@@ -1,5 +1,6 @@
 import { serve } from '@hono/node-server';
 import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { IncomingMessage } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import twilioLib from 'twilio';
@@ -106,6 +107,18 @@ app.use('*', async (c, next) => {
     'http request',
   );
 });
+
+/**
+ * The routes anyone can reach read the body before they can check a
+ * signature (Twilio's covers the body, an owner link's is in it), so its size
+ * is capped first. Twilio's webhooks and the owner's pages are a few KB. Not
+ * on /mcp: that checks its key before reading anything, and the SSE transport
+ * reads the raw request itself.
+ */
+const MAX_PUBLIC_BODY_BYTES = 64 * 1024;
+for (const path of ['/telephony/*', '/approve/*', '/answer/*']) {
+  app.use(path, bodyLimit({ maxSize: MAX_PUBLIC_BODY_BYTES, onError: (c) => c.body(null, 413) }));
+}
 
 app.route('/', healthRoutes);
 app.route('/', approvalRoutes);
@@ -385,6 +398,15 @@ app.post('/telephony/twilio/inbound', async (c) => {
   return c.body(twiml, 200, { 'Content-Type': 'text/xml' });
 });
 
+/** The path of an upgrade request, or undefined if it isn't one. Anyone can send any target, so this never throws. */
+function upgradePath(target: string | undefined): string | undefined {
+  try {
+    return new URL(target ?? '', 'http://localhost').pathname;
+  } catch {
+    return undefined;
+  }
+}
+
 export function startServer() {
   const server = serve({ fetch: app.fetch, port: config.PORT }, (info) => {
     logger.info({ port: info.port }, 'ea listening');
@@ -412,17 +434,28 @@ export function startServer() {
   const wss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request: IncomingMessage, socket, head) => {
-    const url = new URL(request.url ?? '', `http://${request.headers.host}`);
-    logger.info({ path: url.pathname, host: request.headers.host }, 'WS upgrade attempt');
+    // First, before anything can write to it: Node takes its own error
+    // listener off an upgraded socket, and a client that resets the
+    // connection would otherwise end the process, and any live call with it.
+    socket.on('error', (err: Error) => {
+      logger.debug({ err }, 'WS upgrade socket error');
+      socket.destroy();
+    });
+    const pathname = upgradePath(request.url);
+    logger.info({ path: pathname, host: request.headers.host }, 'WS upgrade attempt');
+    if (pathname === undefined) {
+      socket.destroy();
+      return;
+    }
 
-    const isStreamPath = url.pathname === '/telephony/twilio/stream' || url.pathname === '/telephony/twilio/inbound-stream';
-    if (isStreamPath && !isValidTwilioStreamSignature(request, url.pathname)) {
-      logger.warn({ path: url.pathname }, 'WS upgrade rejected — invalid Twilio signature');
+    const isStreamPath = pathname === '/telephony/twilio/stream' || pathname === '/telephony/twilio/inbound-stream';
+    if (isStreamPath && !isValidTwilioStreamSignature(request, pathname)) {
+      logger.warn({ path: pathname }, 'WS upgrade rejected — invalid Twilio signature');
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       return;
     }
 
-    if (url.pathname === '/telephony/twilio/stream') {
+    if (pathname === '/telephony/twilio/stream') {
       // No callId here — Twilio strips query params from the Stream URL
       // (see TwilioProvider.buildTwiml()'s comment); the provider learns
       // callId itself once the 'start' event's customParameters arrive.
@@ -434,7 +467,7 @@ export function startServer() {
       return;
     }
 
-    if (url.pathname === '/telephony/twilio/inbound-stream') {
+    if (pathname === '/telephony/twilio/inbound-stream') {
       // No callId here either — for an inbound call, callId IS Twilio's
       // own CallSid, which the provider learns from the 'start' event's
       // own callSid field (see TwilioProvider.handleInboundMediaStreamConnection).
@@ -446,7 +479,7 @@ export function startServer() {
       return;
     }
 
-    logger.warn({ path: url.pathname }, 'WS upgrade rejected — no matching route');
+    logger.warn({ path: pathname }, 'WS upgrade rejected — no matching route');
     socket.destroy();
   });
 

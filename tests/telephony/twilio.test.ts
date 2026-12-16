@@ -113,6 +113,13 @@ describe('TwilioProvider.handleAmdCallback', () => {
 });
 
 describe('TwilioProvider.handleMediaStreamConnection', () => {
+  it.each([null, 5, 'text'])('ignores a frame whose JSON is %j, not an object', async (frame) => {
+    const provider = await providerWithPlacedCall('call-1', 'CA123');
+    const ws = fakeWebSocket();
+    provider.handleMediaStreamConnection(ws as never);
+    expect(() => ws.emitMessage(frame as never)).not.toThrow();
+  });
+
   it('emits inbound audio as RAW mu-law bytes, not pre-decoded PCM16', async () => {
     // Regression test: a live call connected fine and the caller heard the
     // model speak, but the model never understood anything the caller said —

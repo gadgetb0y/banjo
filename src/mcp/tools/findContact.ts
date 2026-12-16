@@ -38,6 +38,17 @@ async function findGoogleFallback(query: string): Promise<{ bestMatch: Contact |
   }
 }
 
+type Matches = { bestMatch: Contact | undefined; alternates: Contact[] };
+
+function withLocalMatches(addressBook: Matches, local: Matches): Matches {
+  const byId = new Map<string, Contact>();
+  for (const { bestMatch, alternates } of [addressBook, local]) {
+    for (const contact of bestMatch ? [bestMatch, ...alternates] : []) if (!byId.has(contact.id)) byId.set(contact.id, contact);
+  }
+  const [bestMatch, ...alternates] = byId.values();
+  return { bestMatch, alternates };
+}
+
 /**
  * Surfaces "no match" as a clear, distinct shape rather than an undefined
  * bestMatch — the calling skill needs to gracefully offer to add_contact or
@@ -51,8 +62,11 @@ async function findGoogleFallback(query: string): Promise<{ bestMatch: Contact |
  * import back from reconcile.ts.
  */
 export async function findContactHandler(input: z.infer<typeof findContactInputSchema>): Promise<FindContactResult> {
-  const localResult = await findContact(input.query);
-  const result = localResult.bestMatch ? localResult : await findGoogleFallback(input.query);
+  const local = await findContact(input.query);
+  // The owner's own contacts come first, so an agent-added best match means
+  // only an agent's matched. It may stand in for someone who's in the address
+  // book and not here yet, so that's searched too, and its people come first.
+  const result = local.bestMatch && !local.bestMatch.addedByAgent ? local : withLocalMatches(await findGoogleFallback(input.query), local);
 
   if (!result.bestMatch) {
     return {

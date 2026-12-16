@@ -1,7 +1,8 @@
 import pino from 'pino';
 import { config } from '../config/index.js';
+import { errorForLog } from './errors.js';
 
-/** Masks all but the last 4 digits: "+18622904699" → "+•••••••4699". Enough to tell calls apart, not to identify anyone. */
+/** Masks all but the last 4 digits: "+12025550199" → "+•••••••0199". Enough to tell calls apart, not to identify anyone. */
 export function maskPhoneNumber(value: unknown): unknown {
   if (typeof value !== 'string') return value;
   const digits = value.replace(/\D/g, '').length;
@@ -20,7 +21,7 @@ const PHONE_PATHS = ['from', 'to', 'toNumber', 'phoneNumber', 'callerPhoneNumber
 // the pattern the provider adapters already use (textLength). Transcript
 // lines are not here: LOG_TRANSCRIPTS is an explicit, off-by-default opt-in
 // to see exactly that text.
-const CONTENT_PATHS = ['outcome.message', 'outcome.details', 'argsStr'];
+const CONTENT_PATHS = ['outcome.message', 'outcome.details', 'argsStr', 'unparsedArguments'];
 
 export const redactOptions = {
   paths: [...PHONE_PATHS, ...CONTENT_PATHS],
@@ -32,9 +33,13 @@ export const redactOptions = {
       : maskPhoneNumber(value),
 } satisfies pino.LoggerOptions['redact'];
 
+/** Every `{ err }` logged goes through this: see errorForLog for why not pino's own. */
+export const serializers = { err: (err: unknown) => errorForLog(err) };
+
 export const logger = pino({
   level: config.LOG_LEVEL,
   redact: redactOptions,
+  serializers,
   transport:
     config.NODE_ENV === 'development'
       ? { target: 'pino-pretty', options: { colorize: true, translateTime: 'HH:MM:ss', ignore: 'pid,hostname' } }

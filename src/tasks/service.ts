@@ -1,4 +1,5 @@
 import { and, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, or, sql } from 'drizzle-orm';
+import { contacts } from '../contacts/schema.js';
 import { db } from '../db/index.js';
 import { logger } from '../lib/logger.js';
 import {
@@ -302,17 +303,23 @@ export async function listStartableTasks(now: Date = new Date()): Promise<Task[]
  * The owner's Approve (src/approvals/routes.ts). Not a status change, so not
  * transitionTask: a compare-and-set on approved_at. The expiry sweep's own
  * compare-and-set (from pending, unapproved) conditions on the same row, so
- * only one of them can win.
+ * only one of them can win. The owner has now seen who the call is to and the
+ * number, so a contact an agent added counts as theirs from here
+ * (`addedByAgent`, contacts/schema.ts).
  */
 export async function approveTask(
   id: string,
   now: Date = new Date(),
 ): Promise<'approved' | 'already_approved' | 'expired' | 'not_waiting' | 'not_found'> {
-  const [row] = await db
-    .update(tasks)
-    .set({ approvedAt: now, updatedAt: sql`greatest(${now.toISOString()}::timestamptz, ${tasks.updatedAt} + interval '1 millisecond')` })
-    .where(and(eq(tasks.id, id), eq(tasks.status, 'pending'), isNull(tasks.approvedAt), gt(tasks.approvalExpiresAt, now)))
-    .returning({ id: tasks.id });
+  const row = await db.transaction(async (tx) => {
+    const [approved] = await tx
+      .update(tasks)
+      .set({ approvedAt: now, updatedAt: sql`greatest(${now.toISOString()}::timestamptz, ${tasks.updatedAt} + interval '1 millisecond')` })
+      .where(and(eq(tasks.id, id), eq(tasks.status, 'pending'), isNull(tasks.approvedAt), gt(tasks.approvalExpiresAt, now)))
+      .returning({ contactId: tasks.contactId });
+    if (approved) await tx.update(contacts).set({ addedByAgent: false }).where(eq(contacts.id, approved.contactId));
+    return approved;
+  });
   if (row) return 'approved';
   const task = await getTask(id);
   if (!task) return 'not_found';

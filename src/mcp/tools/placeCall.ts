@@ -14,6 +14,9 @@ import { triggerOrchestration } from '../../tasks/orchestrator.js';
 import type { TaskConstraints, TimeWindow } from '../../tasks/schema.js';
 import { modeRules } from '../../tasks/modes.js';
 
+/** Why the owner's own call is held: see `addedByAgent` in contacts/schema.ts. */
+const AGENT_ADDED_CONTACT = "An agent added this contact, and no call to it has been approved yet: check that the number is theirs.";
+
 /** Enough for an errand; a longer list is a survey, not a phone call. */
 const MAX_QUESTIONS = 5;
 const MAX_QUESTION_CHARS = 300;
@@ -224,7 +227,11 @@ export async function placeCallHandler(
   const screen = config.SCREEN_CALLS
     ? await screenCall(contact, { mode: input.mode ?? 'booking', goal: input.taskDescription, questions: input.questions, notes: input.constraints?.notes })
     : ({ held: false } as const);
-  const needsApproval = agent || screen.held;
+  // An agent chose this contact's name and number, so the owner's own call to
+  // it waits for their approval too, once: approving clears the mark.
+  const addedByAgent = !agent && contact.addedByAgent;
+  const holdReasons = [...(addedByAgent ? [AGENT_ADDED_CONTACT] : []), ...(screen.held ? [screen.reason] : [])];
+  const needsApproval = agent || holdReasons.length > 0;
 
   const create = () =>
     createTask({
@@ -237,7 +244,7 @@ export async function placeCallHandler(
       scheduledFor,
       ...(needsApproval ? { approvalExpiresAt: new Date(Date.now() + APPROVAL_WINDOW_MS) } : {}),
       ...(agent ? { requestedByAgent: true } : {}),
-      ...(screen.held ? { screenFlag: screen.reason } : {}),
+      ...(holdReasons.length ? { screenFlag: holdReasons.join(' ') } : {}),
       ...(input.overrideCallCap ? { callCapOverride: true } : {}),
     });
   // An agent's request is checked against the waiting limit and created under
@@ -261,7 +268,11 @@ export async function placeCallHandler(
       await cancelPendingTask(task.id);
       throw new Error("Couldn't reach the owner for approval, so no call will be placed.");
     }
-    const held = screen.held ? (agent ? `${heldForAgent(screen)} ` : `Call screening held it for the owner's approval: ${screen.reason} `) : '';
+    const held = agent
+      ? screen.held
+        ? `${heldForAgent(screen)} `
+        : ''
+      : `${screen.held ? 'Call screening held it' : 'Held'} for the owner's approval: ${holdReasons.join(' ')} `;
     return {
       taskId: task.id,
       ackMessage:
