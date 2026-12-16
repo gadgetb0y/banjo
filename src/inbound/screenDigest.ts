@@ -9,7 +9,8 @@ import { inboundCalls } from './schema.js';
 
 /**
  * The daily digest of screened calls (INBOUND_MODE=screen). A message taken
- * reaches the owner as it happens; spam and hang-ups don't, so this is where
+ * reaches the owner as it happens, and so does a contact's call with no
+ * message; spam and unknown callers' hang-ups don't, so this is where
  * the owner sees what Banjo kept from them, and can spot a real caller among
  * them. Banjo writes every word: the digest holds no caller-supplied text,
  * only times, numbers, contact names and how each call ended.

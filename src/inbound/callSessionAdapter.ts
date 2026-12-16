@@ -3,7 +3,7 @@ import type { CalendarProvider } from '../calendar/types.js';
 import type { CallSessionOptions } from '../session/callSession.js';
 import type { TelephonyProvider } from '../telephony/providers/types.js';
 import { updateInboundCall } from './service.js';
-import { screeningTools } from './screening.js';
+import { notifyKnownCallerLeftNoMessage, screeningTools } from './screening.js';
 import { inboundToolsFor } from './tools.js';
 import type { InboundCall } from './schema.js';
 import type { InboundCallContext } from './types.js';
@@ -28,6 +28,8 @@ export function buildInboundCallSessionOptions(params: {
   screening?: boolean;
 }): CallSessionOptions<InboundCallContext> {
   const { inboundCall, callerPhoneNumber, telephony, calendar, systemPrompt, frontendSystemPrompt, transferAllowed, screening = false } = params;
+  // The call's row as of its end, for notifyIfTerminal below.
+  let finishedCall: InboundCall | undefined;
 
   return {
     // Twilio's own CallSid — the id every TelephonyProvider method is keyed
@@ -100,7 +102,7 @@ export function buildInboundCallSessionOptions(params: {
           if (patch.disclosure === 'missed') {
             logger.warn({ inboundCallId: inboundCall.id }, "inbound call did not open by saying it's an AI");
           }
-          await updateInboundCall(inboundCall.id, { status: patch.kind === 'ended' ? 'ended' : 'error' });
+          finishedCall = await updateInboundCall(inboundCall.id, { status: patch.kind === 'ended' ? 'ended' : 'error' });
           break;
         default: {
           // Exhaustiveness check: if CallSessionStatusPatch grows a new
@@ -119,7 +121,13 @@ export function buildInboundCallSessionOptions(params: {
     },
 
     async notifyIfTerminal() {
-      // No-op — inbound has no call-level "outcome" notification the way
+      // A screened call from a contact that ended with no message taken. Any
+      // result but 'message' counts: a contact is never an unwanted caller,
+      // but one who says nothing can still be ended as one.
+      if (screening && inboundCall.contactId && finishedCall && finishedCall.screenResult !== 'message') {
+        await notifyKnownCallerLeftNoMessage(inboundCall.contactId, callerPhoneNumber);
+      }
+      // Nothing else to send: inbound has no call-level "outcome" notification the way
       // outbound's buildOutcomeSummary/createNotificationChannel does. Each
       // booking/reschedule already sent its own SMS inline (see
       // src/inbound/tools.ts's sendOwnerMessage calls) at the moment it

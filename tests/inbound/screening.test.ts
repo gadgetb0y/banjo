@@ -7,6 +7,9 @@ vi.mock('../../src/inbound/service.js', () => ({ updateInboundCall }));
 const sendOwnerMessage = vi.fn(async () => true);
 vi.mock('../../src/notifications/owner.js', () => ({ sendOwnerMessage }));
 
+const getContact = vi.fn(async (): Promise<{ displayName: string } | undefined> => ({ displayName: 'Robin' }));
+vi.mock('../../src/contacts/service.js', async (importOriginal) => ({ ...(await importOriginal<object>()), getContact }));
+
 const { buildScreenedMessage, buildScreeningSystemPrompt, buildScreeningFrontendPrompt, endUnwantedCallTool, screeningTools, takeMessageAndEndCallTool } =
   await import('../../src/inbound/screening.js');
 const { buildInboundCallSessionOptions } = await import('../../src/inbound/callSessionAdapter.js');
@@ -155,5 +158,67 @@ describe('screening call session', () => {
     });
     expect(options.tools.map((t) => t.name)).toEqual(screeningTools.map((t) => t.name));
     expect(options.tools.map((t) => t.name)).toEqual(['take_message_and_end_call', 'end_unwanted_call']);
+  });
+});
+
+describe('a known contact who leaves no message', () => {
+  function session({ contactId = 'contact-1' as string | null, screening = true } = {}) {
+    return buildInboundCallSessionOptions({
+      inboundCall: { id: 'inbound-call-1', twilioCallSid: 'CA-fake-sid', contactId } as never,
+      callerPhoneNumber: CALLER,
+      telephony: makeContext().telephony,
+      calendar: {} as never,
+      systemPrompt: 'x',
+      transferAllowed: false,
+      screening,
+    });
+  }
+
+  async function endCall(options: ReturnType<typeof session>, screenResult: 'message' | 'unwanted' | null, kind: 'ended' | 'failed' = 'ended') {
+    updateInboundCall.mockImplementation(async () => ({ screenResult }));
+    await options.onStatusChange({ kind, reason: 'stop', disclosure: 'disclosed' });
+    expect(sendOwnerMessage).not.toHaveBeenCalled(); // only once the call is torn down
+    await options.notifyIfTerminal();
+  }
+
+  beforeEach(() => {
+    getContact.mockReset();
+    getContact.mockImplementation(async () => ({ displayName: 'Robin' }));
+  });
+
+  it.each([
+    [null, 'ended'],
+    [null, 'failed'],
+    // The prompt says a contact is never unwanted, but a silent one can still end that way.
+    ['unwanted', 'ended'],
+  ] as const)('tells the owner when the result is %s and the call %s', async (screenResult, kind) => {
+    await endCall(session(), screenResult, kind);
+    expect(sendOwnerMessage).toHaveBeenCalledTimes(1);
+    expect(sendOwnerMessage).toHaveBeenCalledWith(`Missed call from Robin (${CALLER}). They didn't leave a message.`);
+  });
+
+  it('says nothing more when a message was taken', async () => {
+    await endCall(session(), 'message');
+    expect(sendOwnerMessage).not.toHaveBeenCalled();
+  });
+
+  it('leaves an unknown caller to the daily digest', async () => {
+    await endCall(session({ contactId: null }), null);
+    expect(sendOwnerMessage).not.toHaveBeenCalled();
+  });
+
+  it('says nothing on the booking line', async () => {
+    await endCall(session({ screening: false }), null);
+    expect(sendOwnerMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the lookup fails', async () => Promise.reject(new Error('db down'))],
+    ['the contact has no name', async () => ({ displayName: 'Unknown' })],
+    ['the contact is gone', async () => undefined],
+  ])('still tells the owner, by number, when %s', async (_why, lookup) => {
+    getContact.mockImplementation(lookup);
+    await endCall(session(), null);
+    expect(sendOwnerMessage).toHaveBeenCalledWith(`Missed call from ${CALLER}. They didn't leave a message.`);
   });
 });

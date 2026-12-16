@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { config } from '../config/index.js';
 import { spokenNameRule } from '../contacts/pronunciation.js';
+import { getContact } from '../contacts/service.js';
 import { childLogger } from '../lib/logger.js';
 import { sendOwnerMessage } from '../notifications/owner.js';
 import { hangUpAfterSpeaking, runToolSafely } from '../voice/tools/callTools.js';
@@ -73,6 +74,24 @@ export const takeMessageAndEndCallTool: VoiceTool<TakeMessageInput, InboundCallC
     });
   },
 });
+
+/**
+ * Tells the owner right away that someone in their contacts called and left no
+ * message: they hung up, or the call dropped. Before this, the only sign was
+ * a line in the daily digest. Never throws: if the name can't be looked up,
+ * the number goes alone.
+ */
+export async function notifyKnownCallerLeftNoMessage(contactId: string, callerPhoneNumber: string): Promise<void> {
+  let name: string | undefined;
+  try {
+    name = (await getContact(contactId))?.displayName;
+  } catch (err) {
+    log.error({ err, contactId }, 'contact lookup for a missed-call alert failed');
+  }
+  // 'Unknown' is the placeholder for a synced contact with no name.
+  const who = name && name !== 'Unknown' ? `${name} (${callerPhoneNumber})` : callerPhoneNumber;
+  await sendOwnerMessage(`Missed call from ${who}. They didn't leave a message.`);
+}
 
 const UNWANTED_KINDS = ['robocall', 'sales', 'scam', 'no_reason_given', 'other'] as const;
 
