@@ -485,6 +485,11 @@ is the one action here that can't be taken back. So the gate is in Banjo, keyed 
   At most 3 requests wait at once; the check and the insert run under one lock (`withApprovalRequestLock`).
   A request the agent cancels keeps its place until its 30 minutes are up (`countOpenApprovalRequests`), so
   cancelling and asking again can't flood the owner with messages.
+- A contact the agent key added is marked `contacts.added_by_agent`. The owner's own `place_call` to it waits for
+  approval like an agent's, since the agent chose both its name and number, and the owner's session finds contacts
+  by name. Approving any call to it clears the mark: the page showed the number. `find_contact` lists the owner's
+  contacts first, and when only an agent's match, searches the address book too. Contacts added before this column
+  existed aren't marked.
 - The agent key can't use up the owner's calls or stop them. The owner's `place_call` cap check leaves out
   agent requests still waiting for approval (each is counted again before it dials), and the agent key's
   `cancel_task` and `stop_call` reach only calls it asked for (`askedByAgent`, the `requested_by_agent`
@@ -527,6 +532,10 @@ if Banjo recorded it with the tool), or stop the owner. An approved call goes ah
 ---
 
 ## Error handling & state
+
+Errors are logged through `errorForLog` (`src/lib/errors.ts`), which lists what may go in (type, message, code,
+status, stack frames): an HTTP client's error carries the whole request, credentials included, and a failed query's
+carries the row. MCP clients and the model on a call get `publicErrorMessage` instead, with no SQL or values.
 
 - **Telephony socket drops mid-call:** no auto-resume is possible (PSTN doesn't support it) — `CallSession` disconnects the Voice AI leg immediately (avoids leaking billed connection time), records the failure, and the task moves to `failed`. Steve has to call back himself; that's a hard constraint of telephony, not a design gap.
 - **Voice AI provider errors:** each adapter is responsible for surfacing errors via the normalized `error` event; `CallSession`'s current v1 behavior is to fail the call attempt rather than attempt an in-session reconnect (a reconnect-with-condensed-context-replay is a reasonable v1.1 addition, deliberately out of scope for the initial scaffold — these are short calls, so a failed attempt surfacing to Steve promptly is an acceptable v1 behavior).

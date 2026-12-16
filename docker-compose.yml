@@ -6,8 +6,10 @@ services:
       POSTGRES_USER: banjo
       POSTGRES_PASSWORD: banjo
       POSTGRES_DB: banjo
+    # This machine only: the password above is a fixed default. `npm run dev`
+    # and the tests reach it on localhost; the app container doesn't need it.
     ports:
-      - '5432:5432'
+      - '127.0.0.1:5432:5432'
     volumes:
       - banjo_postgres_data:/var/lib/postgresql/data
       - ./scripts/init-test-db.sql:/docker-entrypoint-initdb.d/10-init-test-db.sql:ro

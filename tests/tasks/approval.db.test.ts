@@ -51,6 +51,17 @@ describe('approval writes', () => {
     expect(approval.approvalState(after!)).toBe('approved');
   });
 
+  it("an approval vouches for a contact an agent added; a refused one doesn't", async () => {
+    const [c] = await db.insert(contacts).values({ displayName: 'Salon', phoneNumber: '+12025550143', addedByAgent: true }).returning();
+    const added = async () => (await db.select().from(contacts))[0].addedByAgent;
+    const expired = await agentTask(c.id, new Date(Date.now() - MIN));
+    expect(await service.approveTask(expired.id)).toBe('expired');
+    expect(await added()).toBe(true);
+    const t = await agentTask(c.id, new Date(Date.now() + 30 * MIN));
+    expect(await service.approveTask(t.id)).toBe('approved');
+    expect(await added()).toBe(false);
+  });
+
   it('refuses an expired, a cancelled, an unknown, and an owner task', async () => {
     const c = await contactRow();
     const expired = await agentTask(c.id, new Date(Date.now() - MIN));

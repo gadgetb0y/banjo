@@ -423,6 +423,11 @@ export class TwilioProvider implements TelephonyProvider {
         logger.warn({ err, callId }, 'failed to parse Twilio media-stream message as JSON');
         return;
       }
+      // Valid JSON that isn't an object (`null`) would throw below, and an uncaught throw here ends the process.
+      if (typeof msg !== 'object' || msg === null) {
+        logger.warn({ callId }, 'ignored a Twilio media-stream message that is not an object');
+        return;
+      }
 
       switch (msg.event) {
         case 'connected': {

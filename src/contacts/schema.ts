@@ -1,4 +1,4 @@
-import { pgEnum, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { boolean, pgEnum, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 
 export const contactCategoryEnum = pgEnum('contact_category', [
   'salon',
@@ -36,6 +36,11 @@ export const contacts = pgTable(
     // record_do_not_call). With SCREEN_CALLS on, a later call to them waits
     // for the owner's approval. Cleared only with the owner's key.
     doNotCallAt: timestamp('do_not_call_at', { withTimezone: true }),
+    // Added with the agent key, and the owner hasn't approved a call to it
+    // yet. The owner's own call to it waits for approval (place_call): the
+    // agent chose both the name and the number. Approving any call to it, on a
+    // page that shows the number, clears this (tasks/service.ts's approveTask).
+    addedByAgent: boolean('added_by_agent').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },

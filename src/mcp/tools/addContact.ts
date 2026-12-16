@@ -62,7 +62,7 @@ export async function addContactHandler(
     throw new Error(`A contact's name from an agent must be one line of at most ${MAX_AGENT_NAME_CHARS} characters: it goes into every call to them.`);
   }
   try {
-    const contact = await addContact(input);
+    const contact = await addContact({ ...input, addedByAgent: ctx.role === 'agent' });
     return { created: true, contact };
   } catch (err) {
     if (isContactsUniqueViolation(err)) {

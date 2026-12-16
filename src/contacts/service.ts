@@ -38,6 +38,7 @@ export async function addContact(input: {
   email?: string;
   googleResourceName?: string;
   relationshipTier?: NewContact['relationshipTier'];
+  addedByAgent?: boolean;
 }): Promise<Contact> {
   const [row] = await db
     .insert(contacts)
@@ -51,6 +52,7 @@ export async function addContact(input: {
       email: input.email,
       googleResourceName: input.googleResourceName,
       relationshipTier: input.relationshipTier,
+      addedByAgent: input.addedByAgent ?? false,
     })
     .returning();
   if (!row) throw new Error('Failed to insert contact');
@@ -180,6 +182,9 @@ export async function findContact(query: string): Promise<FindContactResult> {
     .from(contacts)
     .where(or(ilike(contacts.displayName, `%${query}%`), ilike(contacts.notes, `%${query}%`)));
   if (matches.length > 0) {
+    // The owner's own contacts first: an agent can add a stranger's number
+    // under any name.
+    matches.sort((a, b) => Number(a.addedByAgent) - Number(b.addedByAgent));
     return { bestMatch: matches[0], alternates: matches.slice(1) };
   }
   return { bestMatch: undefined, alternates: [] };

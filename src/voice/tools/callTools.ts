@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { SlotUnavailableError } from '../../calendar/types.js';
 import { config, disclosureLine, disclosureLineWithoutNotice } from '../../config/index.js';
+import { publicErrorMessage } from '../../lib/errors.js';
 import { childLogger } from '../../lib/logger.js';
 import { formatInZone, formatSpokenInZone, zonedTimeToUtcIso } from '../../lib/timezone.js';
 import { TimeoutError, withTimeout } from '../../lib/withTimeout.js';
@@ -42,7 +43,7 @@ export async function runToolSafely<T>(toolName: string, work: () => Promise<T>)
     return {
       ok: false,
       error: isTimeout ? 'timeout' : isSlotConflict ? 'slot_unavailable' : 'upstream_error',
-      message: err instanceof Error ? err.message : String(err),
+      message: publicErrorMessage(err),
     };
   }
 }

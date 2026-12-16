@@ -65,6 +65,35 @@ describe('findContactHandler', () => {
     expect(findByName).not.toHaveBeenCalled();
   });
 
+  it("looks in the address book too when only an agent's contact matches, and puts the address book's first", async () => {
+    await addContact({ displayName: "Dr. Smith's office", phoneNumber: '+12025550143', addedByAgent: true });
+    vi.mocked(findByName).mockResolvedValue([
+      { googleResourceName: 'people/c1', displayName: 'Dr. Smith', phoneNumber: '+12025550177', email: undefined, relationLabels: [], groupLabels: [] },
+    ]);
+    const result = await findContactHandler({ query: 'Dr. Smith' });
+    expect(result.bestMatch.phoneNumber).toBe('+12025550177');
+    expect(result.alternates.map((c: any) => [c.phoneNumber, c.addedByAgent])).toEqual([['+12025550143', true]]);
+  });
+
+  it("puts the owner's own contact before an agent's of the same name", async () => {
+    await addContact({ displayName: 'Dr. Smith', phoneNumber: '+12025550143', addedByAgent: true });
+    await addContact({ displayName: 'Dr. Smith', phoneNumber: '+12025550177' });
+    const result = await findContactHandler({ query: 'Dr. Smith' });
+    expect(result.bestMatch.phoneNumber).toBe('+12025550177');
+    expect(result.alternates).toHaveLength(1);
+    expect(findByName).not.toHaveBeenCalled();
+  });
+
+  it("returns an agent's contact once when the address book has the same number", async () => {
+    await addContact({ displayName: 'Dr. Smith', phoneNumber: '+12025550143', addedByAgent: true });
+    vi.mocked(findByName).mockResolvedValue([
+      { googleResourceName: 'people/c2', displayName: 'Dr. Smith', phoneNumber: '+12025550143', email: undefined, relationLabels: [], groupLabels: [] },
+    ]);
+    const result = await findContactHandler({ query: 'Dr. Smith' });
+    expect(result.bestMatch.phoneNumber).toBe('+12025550143');
+    expect(result.alternates).toEqual([]);
+  });
+
   it('falls back to Google Contacts and auto-provisions on a local miss', async () => {
     vi.mocked(findByName).mockResolvedValue([
       {

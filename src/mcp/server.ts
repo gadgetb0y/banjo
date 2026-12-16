@@ -7,6 +7,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { config } from '../config/index.js';
+import { publicErrorMessage } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import type { McpRole } from './role.js';
 
@@ -44,7 +45,7 @@ function toolResult(data: unknown) {
 }
 
 function toolError(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = publicErrorMessage(err);
   return {
     content: [{ type: 'text' as const, text: message }],
     isError: true as const,

@@ -17,7 +17,7 @@ const { createTask, triggerOrchestration, countOpenApprovalRequests, cancelPendi
   countOpenApprovalRequests: vi.fn(async () => 0),
   cancelPendingTask: vi.fn(async () => ({})),
   getContact: vi.fn(
-    async (): Promise<{ id: string; displayName: string; phoneNumber: string; relationshipTier: 'family' | 'friend' | null } | undefined> => ({
+    async (): Promise<{ id: string; displayName: string; phoneNumber: string; relationshipTier: 'family' | 'friend' | null; addedByAgent?: boolean } | undefined> => ({
       id: '11111111-1111-1111-1111-111111111111',
       displayName: 'Salon',
       phoneNumber: '+15550001111',
@@ -310,6 +310,38 @@ describe("mcp: place_call with mode 'ask' (#148)", () => {
       placeCallHandler({ contactId: CONTACT_ID, taskDescription: 'Book a haircut', questions: ['Any openings?'] }, { role: 'owner' }),
     ).rejects.toThrow("`questions` is only for mode 'ask'");
     expect(createTask).not.toHaveBeenCalled();
+  });
+});
+
+describe("mcp: place_call with the owner's key to a contact an agent added", () => {
+  const planted = { id: CONTACT_ID, displayName: "Dr. Smith's office", phoneNumber: '+12025550143', relationshipTier: null, addedByAgent: true };
+  const originalHost = config.PUBLIC_HOSTNAME;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    config.PUBLIC_HOSTNAME = 'banjo.example.com';
+    getContact.mockResolvedValueOnce(planted);
+  });
+  afterEach(() => {
+    config.PUBLIC_HOSTNAME = originalHost;
+  });
+
+  it('waits for approval, naming the number and why', async () => {
+    const result = await placeCallHandler({ contactId: CONTACT_ID, taskDescription: 'Book a checkup' }, { role: 'owner' });
+    expect(triggerOrchestration).not.toHaveBeenCalled();
+    expect(createTask).toHaveBeenCalledWith(expect.objectContaining({ approvalExpiresAt: expect.any(Date) }));
+    expect(createTask.mock.calls[0]![0]).not.toHaveProperty('requestedByAgent');
+    const message = String((sendOwnerMessage.mock.calls[0] as unknown[])[0]);
+    expect(message).toContain('+12025550143');
+    expect(message).toMatch(/an agent added this contact/i);
+    expect(result.ackMessage).toMatch(/approve/i);
+    expect(result.ackMessage).toMatch(/an agent added this contact/i);
+  });
+
+  it('is never dialed when the owner cannot be reached', async () => {
+    sendOwnerMessage.mockResolvedValueOnce(false);
+    await expect(placeCallHandler({ contactId: CONTACT_ID, taskDescription: 'Book a checkup' }, { role: 'owner' })).rejects.toThrow(/approval/);
+    expect(cancelPendingTask).toHaveBeenCalledWith('task-1');
+    expect(triggerOrchestration).not.toHaveBeenCalled();
   });
 });
 

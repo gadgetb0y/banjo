@@ -50,6 +50,8 @@ at all. Don't interrogate for details you can infer or that don't matter yet.
 Call `find_contact(query)`.
 
 - **Clear match** → use it.
+- **`addedByAgent: true` on the match** → an agent chose that name and number. Tell the principal the
+  number and that an agent added it, and check it's right. The first call to it waits for their approval.
 - **No match** → ask the principal for a phone number (required) plus category/notes if useful,
   then `add_contact`. Don't guess a phone number or invent one.
 - **Multiple plausible alternates** → ask the principal which one, don't silently pick the top hit.

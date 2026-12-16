@@ -1,4 +1,6 @@
-import type { AddressInfo } from 'node:net';
+import { once } from 'node:events';
+import { request as httpRequest, type Server as HttpServer } from 'node:http';
+import { connect as tcpConnect, type AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
@@ -129,7 +131,9 @@ describe('Media Streams WebSocket upgrade signature (GHSA-5x8v-r99f-ph3m)', () =
   });
 
   afterAll(async () => {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    (server as HttpServer).closeAllConnections(); // fetch keeps its connections open
+    await closed;
   });
 
   /** Resolves 'open' or the HTTP status the upgrade was refused with. */
@@ -175,6 +179,109 @@ describe('Media Streams WebSocket upgrade signature (GHSA-5x8v-r99f-ph3m)', () =
   it('refuses a signature made with another auth token', async () => {
     const forged = twilioLib.getExpectedTwilioSignature('not-the-auth-token', `wss://${TEST_HOSTNAME}/telephony/twilio/stream`, {});
     expect(await connect('/telephony/twilio/stream', forged)).toBe(403);
+  });
+
+  // An uncaught error here ends the process, and any live call with it.
+  async function uncaughtDuring(work: () => Promise<void>): Promise<unknown[]> {
+    const caught: unknown[] = [];
+    const existing = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', (err) => caught.push(err));
+    try {
+      await work();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      process.removeAllListeners('uncaughtException');
+      for (const listener of existing) process.on('uncaughtException', listener);
+    }
+    return caught;
+  }
+
+  const upgrade = (target: string, host: string) =>
+    `GET ${target} HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`;
+
+  it.each([
+    ['an unparseable path', '//', 'h'],
+    ['a Host with a space', '/telephony/twilio/stream', 'a b'],
+    ['a Host that is not one', '/telephony/twilio/stream', '['],
+  ])('closes an upgrade with %s, and keeps serving', async (_label, target, host) => {
+    const caught = await uncaughtDuring(async () => {
+      const socket = tcpConnect(port, '127.0.0.1');
+      socket.on('error', () => {});
+      socket.resume();
+      socket.write(upgrade(target, host));
+      await Promise.race([once(socket, 'close'), new Promise((resolve) => setTimeout(resolve, 500))]);
+      socket.destroy();
+    });
+    expect(caught).toEqual([]);
+    expect((await fetch(`http://127.0.0.1:${port}/health`)).status).toBe(200);
+  });
+
+  it('survives a client that resets the connection after its upgrade is refused', async () => {
+    const caught = await uncaughtDuring(async () => {
+      const socket = tcpConnect(port, '127.0.0.1');
+      socket.on('error', () => {});
+      socket.write(upgrade('/telephony/twilio/stream', 'h'));
+      await once(socket, 'data');
+      socket.resetAndDestroy();
+    });
+    expect(caught).toEqual([]);
+  });
+
+  /** POSTs `bytes` to `path` in chunks with no Content-Length; resolves the status. */
+  function postChunked(path: string, bytes: number): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest(
+        { host: '127.0.0.1', port, path, method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' } },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', reject);
+      for (let sent = 0; sent < bytes; sent += 16_384) req.write('a'.repeat(16_384));
+      req.end();
+    });
+  }
+
+  it.each(['/telephony/twilio/twiml', '/telephony/twilio/inbound', '/approve/x', '/answer/x'])(
+    'refuses an oversized body to %s before reading it all',
+    async (path) => {
+      const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'a='.padEnd(200_000, 'a'),
+      });
+      expect(res.status).toBe(413);
+      expect(await postChunked(path, 200_000)).toBe(413);
+    },
+  );
+
+  it('still reads an ordinary signed webhook sent in chunks', async () => {
+    const path = '/telephony/twilio/twiml?callId=call-1';
+    const params = { CallSid: 'CA1' };
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port,
+          path,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'X-Twilio-Signature': twilioLib.getExpectedTwilioSignature(config.TWILIO_AUTH_TOKEN as string, TWIML_URL, params),
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', reject);
+      req.write('CallSid=');
+      req.end('CA1');
+    });
+    expect(status).toBe(200);
   });
 
   it('lets an unsigned upgrade through only with TWILIO_WEBHOOK_VALIDATION_ENABLED off', async () => {
