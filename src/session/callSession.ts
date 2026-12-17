@@ -1,4 +1,5 @@
-import { config, RECORDING_NOTICE } from '../config/index.js';
+import { config } from '../config/index.js';
+import { recordingNoticeEnd, saysRecordingNotice } from '../lib/recordingNotice.js';
 import { logger } from '../lib/logger.js';
 import type { TelephonyEvent, TelephonyProvider } from '../telephony/providers/types.js';
 import { createVoiceAIProvider } from '../voice/factory.js';
@@ -63,6 +64,12 @@ const MAX_END_REFUSALS = 3;
 // no goodbye said (#139): the retry after a refusal can't be refused again, or
 // refusals could hold a call open, but the other party should still hear one.
 export const FALLBACK_GOODBYE = 'Okay, take care. Bye!';
+// Said by CallSession itself when a call reaches maxCallMs, before it hangs up.
+export const CALL_LIMIT_GOODBYE = "I'm sorry, I have to end the call here. Thank you for calling. Goodbye!";
+// Stands in callEndingToolCallId while that goodbye is said: no tool's id.
+const CALL_LIMIT_ENDING = 'call_limit';
+// How soon a call past its limit is looked at again when a tool was already ending or transferring it.
+const CALL_LIMIT_RECHECK_MS = 5000;
 // The error codes a call-ending tool is refused with, waiting for a goodbye or
 // an answer (#102, #130, #133, #167). The evals count each as a rescue (#188).
 export const REFUSAL_ERRORS = ['callee_speaking', 'unanswered_question', 'no_reply', 'no_goodbye'] as const;
@@ -228,11 +235,13 @@ export interface CallSessionOptions<TCtx = CallContext> {
   tools: VoiceTool<any, TCtx>[];
   /**
    * Record this call (#8). Recording starts only once Banjo has said the
-   * recording notice (RECORDING_NOTICE) — disclosure is a prompt rule, so
+   * recording notice (lib/recordingNotice.ts) — disclosure is a prompt rule, so
    * this is what guarantees nothing is recorded before the other party is
    * told. The other party's greeting and Banjo's opener aren't on it.
    */
   recordCalls?: boolean;
+  /** The longest this call may last, from the session's start (inbound: INBOUND_MAX_CALL_MINUTES). Banjo then says a fixed goodbye and hangs up. Unset: no limit. */
+  maxCallMs?: number;
   /** Whether CallSession should prompt the model to speak first once the call connects, before any caller input. Inbound: true. Outbound: unset/false — the callee naturally speaks first. */
   greetOnConnect?: boolean;
   /**
@@ -382,8 +391,7 @@ export class CallSession<TCtx = CallContext> {
    * scheduled → started. An interruption before turn_end drops back to idle:
    * the notice's audio may have been cut off before it was heard. One after
    * turn_end but before the notice has played cancels the call's recording
-   * for good (#71): 'cancelled' never re-arms, since RECORDING_NOTICE would
-   * match any later line that merely says "recorded".
+   * for good (#71): 'cancelled' never re-arms.
    */
   private recordingState: 'idle' | 'awaiting_turn_end' | 'scheduled' | 'cancelled' = 'idle';
   /**
@@ -393,6 +401,14 @@ export class CallSession<TCtx = CallContext> {
    */
   private recordingOps: Promise<unknown> = Promise.resolve();
   private recordingTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * They talked over Banjo's current turn, so its audio was cut off. Set until
+   * the turn ends: a cut line's whole text still arrives, after the cut, and a
+   * recording notice in it was not heard.
+   */
+  private turnCutOff = false;
+  /** Ends the call at maxCallMs. */
+  private callLimitTimer: ReturnType<typeof setTimeout> | null = null;
   /** When the recording notice itself is estimated to finish playing — a barge-in before then may have flushed it (#71). */
   private recordingNoticePlayedAt = 0;
   /** How far through the notice's turn, by its words, the notice sentence ends (0–1). */
@@ -464,6 +480,9 @@ export class CallSession<TCtx = CallContext> {
 
     telephony.on('event', this.handleTelephonyEvent);
     this.voiceAI.on('event', this.handleVoiceAIEvent);
+    // From here, not from 'connected': a caller who hangs up before the audio
+    // stream opens never connects, and the voice session would stay open.
+    if (this.opts.maxCallMs !== undefined) this.armCallLimit(this.opts.maxCallMs);
 
     try {
       const { providerCallId } = await this.opts.beginCall();
@@ -649,7 +668,7 @@ export class CallSession<TCtx = CallContext> {
               this.clearUnansweredQuestionTimer();
             }
           }
-          if (event.role === 'assistant' && RECORDING_NOTICE.test(event.text) && this.opts.recordCalls && this.recordingState === 'idle') {
+          if (event.role === 'assistant' && this.opts.recordCalls && this.recordingState === 'idle' && !this.turnCutOff && saysRecordingNotice(event.text)) {
             this.recordingState = 'awaiting_turn_end';
             this.recordingNoticeFraction = noticeFraction(event.text);
           }
@@ -687,6 +706,8 @@ export class CallSession<TCtx = CallContext> {
         // #8: cut off before its turn ended, the recording notice may never
         // have reached the other party. Wait for Banjo to say it again.
         if (this.recordingState === 'awaiting_turn_end') this.recordingState = 'idle';
+        // Before the line's text has arrived, the same cut is remembered here.
+        if (this.responseActive || this.turnAudioMs > 0) this.turnCutOff = true;
         // #71: the turn can end well before its audio has played (the model
         // writes faster than it speaks), so the flush may also take a notice
         // whose recording is already scheduled. Once it has played, keep it:
@@ -739,6 +760,7 @@ export class CallSession<TCtx = CallContext> {
         this.clearSilenceWatchdog();
         this.responseActive = false;
         if (this.recordingState === 'awaiting_turn_end') this.scheduleRecordingStart();
+        this.turnCutOff = false;
         this.turnAudioMs = 0;
         this.assistantPartial = '';
         this.endCutTurn();
@@ -850,6 +872,35 @@ export class CallSession<TCtx = CallContext> {
         .then(({ recordingId }) => this.opts.onStatusChange({ kind: 'recording_started', recordingId }))
         .catch((err) => logger.error({ err, callId }, 'failed to start call recording — the call continues unrecorded'));
     }, delay);
+  }
+
+  private armCallLimit(ms: number): void {
+    this.callLimitTimer = setTimeout(() => void this.callLimitReached(), ms);
+  }
+
+  private clearCallLimit(): void {
+    if (this.callLimitTimer) clearTimeout(this.callLimitTimer);
+    this.callLimitTimer = null;
+  }
+
+  /**
+   * The call has lasted maxCallMs: a fixed goodbye, then the normal ending,
+   * which waits for a tool still running (a booking being written). The
+   * goodbye doesn't have to be heard: someone talking over it can't keep the
+   * call open.
+   */
+  private async callLimitReached(): Promise<void> {
+    this.callLimitTimer = null;
+    if (this.isEnding()) return;
+    // A tool is ending or transferring the call already. If that fails, the call is Banjo's again.
+    if (this.callEndingToolCallId !== null) return this.armCallLimit(CALL_LIMIT_RECHECK_MS);
+    logger.warn({ callId: this.opts.callId, maxCallMs: this.opts.maxCallMs }, 'call reached its maximum length — ending it');
+    if (this.state !== 'connecting') {
+      // No tool may end the call, and no nudge may prompt Banjo, during the goodbye.
+      this.callEndingToolCallId = CALL_LIMIT_ENDING;
+      await this.deliverVerbatim([CALL_LIMIT_GOODBYE]).catch((err: unknown) => logger.warn({ err, callId: this.opts.callId }, 'could not say goodbye at the call limit'));
+    }
+    await this.end('call_limit');
   }
 
   /** Runs a recording start or stop after any still in flight (see recordingOps). */
@@ -1750,6 +1801,7 @@ export class CallSession<TCtx = CallContext> {
 
   private async fail(reason: string, err: unknown): Promise<void> {
     if (this.state === 'ended' || this.state === 'error' || this.state === 'ending') return;
+    this.clearCallLimit();
     this.clearSilenceWatchdog();
     this.clearUnansweredQuestionTimer();
     this.clearQuietAfterQuestionTimer();
@@ -1869,6 +1921,7 @@ export class CallSession<TCtx = CallContext> {
 
   private async end(reason: string, how: { stopped?: true } = {}): Promise<void> {
     if (this.state === 'ended' || this.state === 'error' || this.state === 'ending') return;
+    this.clearCallLimit();
     this.clearSilenceWatchdog();
     this.clearUnansweredQuestionTimer();
     this.clearQuietAfterQuestionTimer();
@@ -1921,15 +1974,11 @@ export class CallSession<TCtx = CallContext> {
  * How far through `text`, by characters, the sentence carrying the recording
  * notice ends (0–1): a rough stand-in for how far through the turn's audio
  * the notice has finished playing. Every estimate here errs late, toward
- * treating a barge-in as having flushed the notice: it times the LAST
- * "record" in the line (an earlier "Banjo's record" isn't the notice), and
- * gives up (1, the turn's end) when digits come first, since a phone number
- * takes far longer to say than its characters suggest.
+ * treating a barge-in as having flushed the notice: it times the last notice
+ * in the line, and gives up (1, the turn's end) when digits come first, since
+ * a phone number takes far longer to say than its characters suggest.
  */
 function noticeFraction(text: string): number {
-  const matches = [...text.matchAll(new RegExp(RECORDING_NOTICE.source, 'gi'))];
-  const match = matches[matches.length - 1];
-  if (!match || /\d/.test(text.slice(0, match.index))) return 1;
-  const sentenceEnd = text.slice(match.index).search(/[.!?]/);
-  return sentenceEnd === -1 ? 1 : (match.index + sentenceEnd + 1) / text.length;
+  const end = recordingNoticeEnd(text);
+  return end === undefined || /\d/.test(text.slice(0, end)) ? 1 : end / text.length;
 }

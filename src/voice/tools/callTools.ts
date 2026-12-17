@@ -210,6 +210,22 @@ function afterBookingStep(mode: string | undefined, spokenStart: string): string
   );
 }
 
+/** Long enough for a yearly checkup booked a little early, and no further: past that it's a wrong year. */
+const MAX_BOOKING_LOOKAHEAD_DAYS = 400;
+const MAX_BOOKING_MINUTES = 24 * 60;
+/** "Come right now" may be a minute or two old by the time it's recorded. */
+const BOOKING_PAST_GRACE_MS = 5 * MS_PER_MINUTE;
+
+/** A time no real booking has: a misheard year, or a model talked into filling the calendar. */
+function implausibleBooking(startUtcIso: string, durationMinutes: number) {
+  const untilStart = Date.parse(startUtcIso) - Date.now();
+  const refuse = <E extends string>(error: E, message: string) => ({ ok: false as const, error, message: `${message} Nothing was booked. Check the date, time and length with them.` });
+  if (untilStart < -BOOKING_PAST_GRACE_MS) return refuse('in_the_past', 'That time has already passed.');
+  if (untilStart > MAX_BOOKING_LOOKAHEAD_DAYS * 24 * 60 * MS_PER_MINUTE) return refuse('too_far_ahead', `That is more than ${MAX_BOOKING_LOOKAHEAD_DAYS} days away.`);
+  if (durationMinutes > MAX_BOOKING_MINUTES) return refuse('too_long', 'That is longer than a day.');
+  return undefined;
+}
+
 export const confirmAppointmentTool: VoiceTool<{
   confirmedStart: string;
   durationMinutes: number;
@@ -264,6 +280,9 @@ export const confirmAppointmentTool: VoiceTool<{
           message: 'This call has already been recorded as over, so nothing was booked.',
         };
       }
+
+      const implausible = implausibleBooking(startUtcIso, input.durationMinutes);
+      if (implausible) return implausible;
 
       // Idempotency key is derived server-side from the call attempt id and
       // is NEVER accepted as a model-supplied argument. LLMs are unreliable

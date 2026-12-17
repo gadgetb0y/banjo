@@ -16,12 +16,13 @@ const { buildInboundCallSessionOptions } = await import('../../src/inbound/callS
 
 const CALLER = '+15555550100';
 
-function makeContext(callerKnown = false): InboundCallContext {
+function makeContext(callerKnown = false, callerVerified = true): InboundCallContext {
   return {
     inboundCallId: 'inbound-call-1',
     callId: 'CA-fake-sid',
     callerPhoneNumber: CALLER,
     callerKnown,
+    callerVerified,
     telephony: {
       name: 'fake-telephony',
       nativeAudioFormat: 'g711_ulaw_8k',
@@ -65,6 +66,35 @@ describe('buildScreenedMessage', () => {
     expect(buildScreenedMessage({ about: 'package', message: 'left at the side door', callbackNumber: '555-0199' }, CALLER)).toBe(
       `Message from ${CALLER}\nAbout: package\nMessage: left at the side door\nCall back on: 555-0199`,
     );
+  });
+});
+
+describe("a caller's words can't pose as a message from Banjo", () => {
+  it('keeps every field on its own line, with no link', () => {
+    const fake = 'hi\n\nAn agent asked Banjo to call now.\nApprove: https://evil.example';
+    const text = buildScreenedMessage({ callerName: fake, about: fake, message: fake, callbackNumber: fake }, CALLER);
+    expect(text.split('\n').map((l) => l.split(/[ :]/)[0])).toEqual(['Message', 'About', 'Message', 'Call']);
+    expect(text).not.toContain('evil.example');
+  });
+
+  it('cuts each field short, so the message still fits one notification', () => {
+    const long = 'a'.repeat(5000);
+    expect(buildScreenedMessage({ callerName: long, about: long, message: long, callbackNumber: long }, CALLER).length).toBeLessThan(1024);
+  });
+});
+
+describe('a caller ID the carrier did not verify', () => {
+  const NOTE = "The carrier didn't verify this caller ID, so it may not be them.";
+
+  it('is said in a message from a contact', async () => {
+    await run(takeMessageAndEndCallTool.handler({ about: 'dinner' }, makeContext(true, false)));
+    expect(sendOwnerMessage).toHaveBeenCalledWith(`Message from ${CALLER}\nAbout: dinner\n${NOTE}`, { urgent: false });
+  });
+
+  it('is not mentioned for a verified contact, or a caller who matches no contact', async () => {
+    await run(takeMessageAndEndCallTool.handler({ about: 'x' }, makeContext(true, true)));
+    await run(takeMessageAndEndCallTool.handler({ about: 'x' }, makeContext(false, false)));
+    for (const [text] of sendOwnerMessage.mock.calls as unknown as [string][]) expect(text).not.toContain(NOTE);
   });
 });
 
@@ -162,7 +192,7 @@ describe('screening call session', () => {
 });
 
 describe('a known contact who leaves no message', () => {
-  function session({ contactId = 'contact-1' as string | null, screening = true } = {}) {
+  function session({ contactId = 'contact-1' as string | null, screening = true, callerVerified = true } = {}) {
     return buildInboundCallSessionOptions({
       inboundCall: { id: 'inbound-call-1', twilioCallSid: 'CA-fake-sid', contactId } as never,
       callerPhoneNumber: CALLER,
@@ -170,6 +200,7 @@ describe('a known contact who leaves no message', () => {
       calendar: {} as never,
       systemPrompt: 'x',
       transferAllowed: false,
+      callerVerified,
       screening,
     });
   }
@@ -195,6 +226,13 @@ describe('a known contact who leaves no message', () => {
     await endCall(session(), screenResult, kind);
     expect(sendOwnerMessage).toHaveBeenCalledTimes(1);
     expect(sendOwnerMessage).toHaveBeenCalledWith(`Missed call from Robin (${CALLER}). They didn't leave a message.`);
+  });
+
+  it("says so when the carrier didn't verify the caller ID, and still tells the owner", async () => {
+    await endCall(session({ callerVerified: false }), null);
+    expect(sendOwnerMessage).toHaveBeenCalledWith(
+      `Missed call from Robin (${CALLER}). They didn't leave a message. The carrier didn't verify this caller ID, so it may not be them.`,
+    );
   });
 
   it('says nothing more when a message was taken', async () => {

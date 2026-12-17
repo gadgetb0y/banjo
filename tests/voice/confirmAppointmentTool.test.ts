@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SlotUnavailableError } from '../../src/calendar/types.js';
 import type { CalendarProvider } from '../../src/calendar/types.js';
 import type { CallContext } from '../../src/session/types.js';
@@ -30,8 +30,38 @@ function makeContext(calendar: CalendarProvider): CallContext {
   };
 }
 
+// Before every date booked in this file: confirm_appointment refuses a time in the past.
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-08-01T12:00:00.000Z') });
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('confirm_appointment refuses a time no real booking has', () => {
+  const calendar = () => ({ createEventIdempotent: vi.fn(async () => ({ eventId: 'e', confirmedStart: '2026-08-05T18:00:00.000Z', confirmedEnd: '2026-08-05T18:30:00.000Z' })) });
+
+  it.each([
+    ['in the past', { confirmedStart: '2020-01-01T09:00:00', durationMinutes: 30 }, 'in_the_past'],
+    ['years ahead', { confirmedStart: '2031-08-05T14:00:00', durationMinutes: 30 }, 'too_far_ahead'],
+    ['a week long', { confirmedStart: '2026-08-05T14:00:00', durationMinutes: 10_080 }, 'too_long'],
+  ])('%s: nothing is written', async (_name, input, error) => {
+    const cal = calendar();
+    const result = await confirmAppointmentTool.handler(input, makeContext(cal as unknown as CalendarProvider));
+    expect(result).toMatchObject({ ok: false, error });
+    expect(cal.createEventIdempotent).not.toHaveBeenCalled();
+    expect(transitionTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a checkup a year from now', { confirmedStart: '2027-08-02T09:00:00', durationMinutes: 60 }],
+    ['an all-day booking', { confirmedStart: '2026-08-05T00:00:00', durationMinutes: 1440 }],
+    ['a walk-in that started while they were talking', { confirmedStart: '2026-08-01T07:58:00', durationMinutes: 30 }],
+  ])('still books %s', async (_name, input) => {
+    const cal = calendar();
+    expect(await confirmAppointmentTool.handler(input, makeContext(cal as unknown as CalendarProvider))).toMatchObject({ ok: true });
+  });
 });
 
 describe('confirmAppointmentTool.handler', () => {

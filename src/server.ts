@@ -9,6 +9,7 @@ import { config } from './config/index.js';
 import { buildInboundCallSessionOptions } from './inbound/callSessionAdapter.js';
 import { resolveCallerContext } from './inbound/callerContext.js';
 import { buildScreeningFrontendPrompt, buildScreeningSystemPrompt } from './inbound/screening.js';
+import { alertUnknownCallersLimit, inboundLimitReached } from './inbound/limits.js';
 import { isFullyAttested, recentOutboundCalls } from './inbound/recentCalls.js';
 import { createInboundCall } from './inbound/service.js';
 import { buildInboundFrontendPrompt, buildInboundSystemPrompt } from './inbound/systemPrompt.js';
@@ -323,7 +324,11 @@ app.post('/telephony/twilio/inbound', async (c) => {
   // ForwardedFrom is set when a carrier forwarded the call here (screening
   // relies on conditional call forwarding), when the carrier passes it on.
   const forwarded = typeof body.ForwardedFrom === 'string' && body.ForwardedFrom !== '';
-  logger.info({ callSid, from, forwarded }, 'inbound call webhook received');
+  // STIR/SHAKEN: how far the carrier vouches for `from`, which can be faked.
+  // Logged because forwarded calls may arrive with less than they set out with.
+  const attestation = typeof body.StirVerstat === 'string' ? body.StirVerstat : undefined;
+  const callerVerified = isFullyAttested(attestation);
+  logger.info({ callSid, from, forwarded, attestation }, 'inbound call webhook received');
 
   if (!callSid) {
     // A CallSid-less POST can't be a real Twilio webhook — registering it
@@ -346,18 +351,30 @@ app.post('/telephony/twilio/inbound', async (c) => {
     // is itself written to fail closed and never throw, but if any lookup path
     // in it ever does, the catch below still rolls the registration back rather
     // than latching isAnyCallActive() to true for the life of the process.
-    const { contactId, greetingContext } = await resolveCallerContext(from);
+    const { contactId, greetingContext: contactGreeting } = await resolveCallerContext(from);
+    // Greeted by name only on a verified number: otherwise anyone faking it
+    // would be told whose it is, and be spoken to as them.
+    const greetingContext = callerVerified ? contactGreeting : undefined;
+    const unverifiedContact = contactId !== undefined && !callerVerified;
+    const limit = await inboundLimitReached({ callerPhoneNumber: from, contactId });
+    if (limit) {
+      telephony.unregisterInboundCall(callSid);
+      logger.warn({ callSid, from, limit }, 'inbound call declined: over a daily limit');
+      if (limit === 'unknown_callers') void alertUnknownCallersLimit().catch((err: unknown) => logger.error({ err }, 'could not tell the owner about the inbound limit'));
+      return c.body(telephony.buildDeclineTwiml(), 200, { 'Content-Type': 'text/xml' });
+    }
     // INBOUND_MODE=screen takes messages for calls the principal didn't
     // answer: no booking, no transfer, no recent-call context.
     const screening = config.INBOUND_MODE === 'screen';
     const inboundCall = await createInboundCall({ twilioCallSid: callSid, callerPhoneNumber: from, contactId, screened: screening });
     // Only a caller recognized from contacts can be put through to the
-    // principal (#66); resolveCallerContext fails closed to no match.
-    const transferAllowed = !screening && contactId !== undefined;
+    // principal (#66), and only on a verified number, since it can be faked;
+    // resolveCallerContext fails closed to no match.
+    const transferAllowed = !screening && contactId !== undefined && callerVerified;
     // A caller returning one of Banjo's calls gets that call (#129): only a
     // recognized caller's own, only with a caller ID the carrier fully
     // attests (it can be spoofed), and the lookup fails closed to none.
-    const recentCalls = !screening && contactId !== undefined && isFullyAttested(body.StirVerstat) ? await recentOutboundCalls(contactId) : [];
+    const recentCalls = !screening && contactId !== undefined && callerVerified ? await recentOutboundCalls(contactId) : [];
 
     // Fire-and-forget, matching src/tasks/orchestrator.ts's triggerOrchestration
     // pattern — a phone call runs for real wall-clock minutes, and this HTTP
@@ -372,11 +389,12 @@ app.post('/telephony/twilio/inbound', async (c) => {
         callerPhoneNumber: from,
         telephony: createTelephonyProvider(),
         calendar,
-        systemPrompt: screening ? buildScreeningSystemPrompt(greetingContext) : buildInboundSystemPrompt(greetingContext, { transferAllowed, recentCalls }),
+        systemPrompt: screening ? buildScreeningSystemPrompt(greetingContext, { unverifiedContact }) : buildInboundSystemPrompt(greetingContext, { transferAllowed, recentCalls }),
         frontendSystemPrompt: screening
-          ? buildScreeningFrontendPrompt(greetingContext)
+          ? buildScreeningFrontendPrompt(greetingContext, { unverifiedContact })
           : buildInboundFrontendPrompt(greetingContext, { transferAllowed, recentCalls }),
         transferAllowed,
+        callerVerified,
         screening,
       }),
     );

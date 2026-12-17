@@ -420,7 +420,8 @@ function isFromBanjo(rawBody, headers, secret) {
 Delivery is at most two attempts: Banjo retries once after 5 seconds on a network error or a
 5xx, and doesn't retry a 4xx. A failed webhook never affects the call or the owner's
 notification. Agent-initiated `cancel_task` and `record_task_outcome` don't send one, since the
-agent already knows the result.
+agent already knows the result. An outcome recorded with the agent key is marked
+`requestedByAgent: true` in `list_recent_tasks`: it's the agent's word, and Banjo didn't see it.
 
 ### Untrusted fields
 

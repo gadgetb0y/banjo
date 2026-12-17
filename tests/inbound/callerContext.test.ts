@@ -70,6 +70,11 @@ describe('resolveCallerContext', () => {
     expect(findByPhone).not.toHaveBeenCalled(); // local match found first, no Google lookup needed
   });
 
+  it("treats a contact an agent added as unknown until the owner approves a call to them", async () => {
+    await addContact({ displayName: 'Your Bank', phoneNumber: '+15551234568', addedByAgent: true });
+    expect(await resolveCallerContext('+15551234568')).toEqual({ contactId: undefined, greetingContext: undefined });
+  });
+
   it('personalizes for a family-tier contact', async () => {
     const contact = await addContact({ displayName: 'Mom', phoneNumber: '+15559990000', relationshipTier: 'family' });
     const result = await resolveCallerContext('+15559990000');

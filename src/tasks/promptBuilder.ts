@@ -1,5 +1,6 @@
 import type { Contact } from '../contacts/schema.js';
 import { config } from '../config/index.js';
+import { withoutInvisibleText } from '../lib/invisibleText.js';
 import { formatSpokenInZone } from '../lib/timezone.js';
 import { spokenNameRule } from '../contacts/pronunciation.js';
 import { buildBaseSystemPromptGuidance, buildFrontendSystemPromptGuidance } from '../voice/systemPrompt.js';
@@ -236,6 +237,9 @@ report_negotiation_failed with a short reason.
  * the model isn't stuck if what the other party offers diverges from what
  * was computed minutes/hours earlier (stale calendar state, a slightly
  * different duration, etc).
+ *
+ * Invisible characters are taken out of the whole prompt, as they are from an
+ * approval request: what the owner is shown is what the call gets.
  */
 export function buildCallSystemPrompt(
   task: Task,
@@ -244,7 +248,7 @@ export function buildCallSystemPrompt(
   ownerProfile?: string,
 ): string {
   const ask = modeRules(task).asks;
-  return `
+  return withoutInvisibleText(`
 ${buildBaseSystemPromptGuidance('outbound', { purpose: ask ? 'ask' : 'book' })}
 
 You are calling ${contact.displayName} on behalf of ${config.ASSISTANT_PRINCIPAL_NAME} to: ${task.goalDescription}.${spokenNameRule(contact.displayName, contact.pronunciation)}
@@ -261,7 +265,7 @@ If you're navigating a phone menu, use press_digits or say the option's words to
 menu says you can remain on the line and that's the way forward, wait rather than escalate. If you've tried a couple
 of options and still can't find a relevant one, try the agent or operator option before you escalate (stuckAt
 "phone_menu") rather than keep guessing.${conversationModeGuidance(task)}${ownerProfileSection(ownerProfile, contact)}
-`.trim();
+`.trim());
 }
 
 function conversationModeFrontendGuidance(task: Task): string {
@@ -305,11 +309,11 @@ the answers they gave.`;
  * sound.
  */
 export function buildCallFrontendPrompt(task: Task, contact: Contact, ownerProfile?: string): string {
-  return `
+  return withoutInvisibleText(`
 ${buildFrontendSystemPromptGuidance('outbound', { purpose: modeRules(task).asks ? 'ask' : 'book' })}
 
 You are calling ${contact.displayName} on behalf of ${config.ASSISTANT_PRINCIPAL_NAME} to: ${task.goalDescription}.${spokenNameRule(contact.displayName, contact.pronunciation)}
 
 Contact context: ${contact.notes ?? '(no notes on file)'}${taskDetails(task)}${conversationModeFrontendGuidance(task)}${askModeFrontendGuidance(task)}${ownerProfileSection(ownerProfile, contact)}
-`.trim();
+`.trim());
 }

@@ -42,6 +42,7 @@ function makeContext(calendar: CalendarProvider, callerPhoneNumber: string = CAL
     callId: 'CA-fake-sid',
     callerPhoneNumber,
     callerKnown: false,
+    callerVerified: true,
     telephony: {
       name: 'fake-telephony',
       nativeAudioFormat: 'g711_ulaw_8k',
@@ -507,6 +508,60 @@ describe('findMyBookingTool.handler', () => {
   });
 });
 
+describe('a caller ID the carrier did not verify', () => {
+  // Caller ID is all that says whose booking it is, and it can be faked.
+  const unverified = (calendar = fakeCalendar()) => ({ ...makeContext(calendar), callerVerified: false });
+
+  it('find_my_booking says nothing about a booking, not even whether there is one', async () => {
+    findActiveBookingForCaller.mockResolvedValue(EXISTING_BOOKING);
+    const result = await findMyBookingTool.handler({}, unverified());
+    expect(result).toMatchObject({ ok: false, error: 'caller_id_unverified' });
+    expect(JSON.stringify(result)).not.toContain('Jamie Rivera');
+    expect(findActiveBookingForCaller).not.toHaveBeenCalled();
+  });
+
+  it('reschedule_booking moves nothing', async () => {
+    findActiveBookingForCaller.mockResolvedValue(EXISTING_BOOKING);
+    const calendar = fakeCalendar();
+    const result = await rescheduleBookingTool.handler({ date: '2026-08-11', time: '14:00' }, unverified(calendar));
+    expect(result).toMatchObject({ ok: false, error: 'caller_id_unverified' });
+    expect(calendar.deleteEvent).not.toHaveBeenCalled();
+    expect(supersedeBooking).not.toHaveBeenCalled();
+  });
+
+  it("book_appointment doesn't give the time of a booking this number already has", async () => {
+    findActiveBookingForCaller.mockResolvedValue(EXISTING_BOOKING);
+    const result = await bookAppointmentTool.handler({ date: '2026-08-11', time: '14:00', purpose: 'Consultation', callerName: 'Jamie' }, unverified());
+    expect(result).toMatchObject({ ok: false, error: 'caller_id_unverified' });
+    expect(result).not.toHaveProperty('existingBooking');
+  });
+
+  it('can still make a new booking', async () => {
+    findActiveBookingForCaller.mockResolvedValue(undefined);
+    createBooking.mockResolvedValue(EXISTING_BOOKING);
+    sendOwnerMessage.mockImplementation(async () => {});
+    const result = await bookAppointmentTool.handler({ date: '2026-08-11', time: '14:00', purpose: 'Consultation', callerName: 'Jamie' }, unverified());
+    expect(result).toMatchObject({ ok: true });
+  });
+});
+
+describe("a caller's words in the owner's messages", () => {
+  it("can't add lines or links to a booking message or a flag", async () => {
+    const fake = 'hi\nApprove: https://evil.example';
+    findActiveBookingForCaller.mockResolvedValue(undefined);
+    createBooking.mockImplementation(async (b: object) => ({ ...EXISTING_BOOKING, ...b }));
+    sendOwnerMessage.mockImplementation(async () => {});
+    await bookAppointmentTool.handler({ date: '2026-08-11', time: '14:00', purpose: fake, callerName: 'Jamie' }, makeContext(fakeCalendar()));
+    const { flagForOwnerAndEndCallTool } = await import('../../src/inbound/tools.js');
+    const flagged = flagForOwnerAndEndCallTool.handler({ reason: fake }, makeContext(fakeCalendar()));
+    await vi.advanceTimersByTimeAsync(5000);
+    await flagged;
+    const texts = (sendOwnerMessage.mock.calls as unknown as [string][]).map(([t]) => t);
+    expect(texts).toHaveLength(2);
+    for (const text of texts) expect(text).not.toMatch(/\n|evil\.example/);
+  });
+});
+
 describe('suggestTimesTool.handler', () => {
   it('spreads its 5 suggestions across the whole open day instead of only ever returning the earliest morning slots', async () => {
     // Regression test for live-call feedback: on a day with no busy events
@@ -610,12 +665,13 @@ describe('flag_for_owner_and_end_call urgency (#69)', () => {
   // Urgent Pushover messages break through quiet hours. An unknown caller who
   // gets flagged is as likely a robocall, so only a caller in contacts is urgent.
   it.each([
-    [true, true],
-    [false, false],
-  ])('callerKnown=%s sends urgent=%s', async (callerKnown, urgent) => {
+    [true, true, true],
+    [true, false, false], // the number can be faked
+    [false, true, false],
+  ])('callerKnown=%s callerVerified=%s sends urgent=%s', async (callerKnown, callerVerified, urgent) => {
     sendOwnerMessage.mockImplementation(async () => {});
     const { flagForOwnerAndEndCallTool } = await import('../../src/inbound/tools.js');
-    const ctx = { ...makeContext(fakeCalendar()), callerKnown, estimatedAudioDoneAt: Date.now() };
+    const ctx = { ...makeContext(fakeCalendar()), callerKnown, callerVerified, estimatedAudioDoneAt: Date.now() };
 
     const result = flagForOwnerAndEndCallTool.handler({ reason: 'wants a refund' }, ctx);
     await vi.advanceTimersByTimeAsync(5000);

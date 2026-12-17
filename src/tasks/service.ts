@@ -253,6 +253,8 @@ export async function recordTaskOutcome(input: {
   goalDescription: string;
   outcome: TaskOutcome;
   calendarEventId?: string;
+  /** Recorded with the agent key: the agent's word, not something Banjo or the owner did. */
+  requestedByAgent?: boolean;
 }): Promise<Task> {
   const status: Task['status'] = input.outcome.kind;
   const [row] = await db
@@ -265,6 +267,7 @@ export async function recordTaskOutcome(input: {
       status,
       outcome: input.outcome,
       calendarEventId: input.calendarEventId,
+      requestedByAgent: input.requestedByAgent ?? false,
     })
     .returning();
   if (!row) throw new Error('Failed to insert task outcome');

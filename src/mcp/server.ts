@@ -8,6 +8,7 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { config } from '../config/index.js';
 import { publicErrorMessage } from '../lib/errors.js';
+import { findInvisibleText } from '../lib/invisibleText.js';
 import { logger } from '../lib/logger.js';
 import type { McpRole } from './role.js';
 
@@ -63,16 +64,28 @@ function toolError(err: unknown) {
  * ignores trailing parameters, so this should satisfy `.tool()`'s overload
  * that takes `(name, description, zodRawShape, callback)`.
  */
-function adapt<TInput>(handler: (input: TInput) => Promise<unknown>) {
-  return async (input: TInput) => {
-    try {
-      const result = await handler(input);
-      return toolResult(result);
-    } catch (err) {
-      logger.error({ err }, 'mcp tool handler failed');
-      return toolError(err);
-    }
-  };
+function adaptFor(role: McpRole) {
+  return <TInput>(handler: (input: TInput) => Promise<unknown>) =>
+    async (input: TInput) => {
+      try {
+        if (role === 'agent') refuseInvisibleText(input);
+        const result = await handler(input);
+        return toolResult(result);
+      } catch (err) {
+        logger.error({ err }, 'mcp tool handler failed');
+        return toolError(err);
+      }
+    };
+}
+
+/**
+ * Nothing the agent key writes may hold text the owner can't see: they'd
+ * approve a call without knowing what else it was told. Checked here, over
+ * every field of every tool, so a new field is covered too.
+ */
+function refuseInvisibleText(input: unknown): void {
+  const field = findInvisibleText(input);
+  if (field !== undefined) throw new Error(`${field} has invisible characters in it. Send it again as plain text, without them.`);
 }
 
 /**
@@ -102,6 +115,7 @@ const RECORDS = { readOnlyHint: false, destructiveHint: false, idempotentHint: f
  * dist/**\/server/mcp.d.ts once `npm install` has run.
  */
 export function createMcpServer({ role }: { role: McpRole }): McpServer {
+  const adapt = adaptFor(role);
   const server = new McpServer({
     name: 'banjo',
     version: PACKAGE_VERSION,
@@ -202,15 +216,15 @@ export function createMcpServer({ role }: { role: McpRole }): McpServer {
     'record_task_outcome',
     'Log the outcome of a task that was completed OUTSIDE the phone-call path (typically an online ' +
       'booking the skill completed itself via browser automation), so it appears in the same task ' +
-      'history as phone-call tasks.',
+      "history as phone-call tasks. One recorded with an agent's key is marked requestedByAgent.",
     recordTaskOutcomeInputSchema.shape,
     { title: 'Record an online booking', ...RECORDS },
-    adapt(recordTaskOutcomeHandler),
+    adapt((input: Parameters<typeof recordTaskOutcomeHandler>[0]) => recordTaskOutcomeHandler(input, { role })),
   );
 
   server.tool(
     'list_recent_tasks',
-    "List the most recently updated tasks (phone calls and online bookings), most recent first. An ask call's answers saved before it ended some other way aren't included: get_task_status has them (collectedAnswers).",
+    "List the most recently updated tasks (phone calls and online bookings), most recent first. An online one with requestedByAgent true is an agent's word that it happened: Banjo didn't see it. An ask call's answers saved before it ended some other way aren't included: get_task_status has them (collectedAnswers).",
     listRecentTasksInputSchema.shape,
     { title: 'List recent tasks', ...READS },
     adapt(listRecentTasksHandler),

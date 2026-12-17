@@ -460,6 +460,21 @@ describe('config: env schema', () => {
     });
   });
 
+  describe('inbound call limits', () => {
+    it('are on by default', async () => {
+      setEnv({});
+      const { config } = await import('../src/config/index.js');
+      expect(config.INBOUND_MAX_CALL_MINUTES).toBe(10);
+      expect(config.INBOUND_MAX_CALLS_PER_CALLER_PER_DAY).toBe(5);
+      expect(config.INBOUND_MAX_UNKNOWN_CALLS_PER_DAY).toBe(30);
+    });
+
+    it.each(['INBOUND_MAX_CALL_MINUTES', 'INBOUND_MAX_CALLS_PER_CALLER_PER_DAY', 'INBOUND_MAX_UNKNOWN_CALLS_PER_DAY'])('%s must be at least 1', async (name) => {
+      setEnv({ [name]: '0' });
+      await expect(import('../src/config/index.js')).rejects.toThrow();
+    });
+  });
+
   describe('RECORD_CALLS (#8)', () => {
     it('is off by default, with a 30-day retention window', async () => {
       setEnv({});
@@ -478,6 +493,12 @@ describe('config: env schema', () => {
       setEnv({ RECORD_CALLS: 'true', DISCLOSURE_LINE: "Hi, I'm {name}'s AI assistant; this call is being recorded." });
       const { disclosureLine } = await import('../src/config/index.js');
       expect(disclosureLine().match(/record/gi)).toHaveLength(1);
+    });
+
+    it("adds the notice when the wording only mentions recording, or says there isn't any", async () => {
+      setEnv({ RECORD_CALLS: 'true', DISCLOSURE_LINE: "Hi, I'm {name}'s AI assistant. I don't record this call." });
+      const { disclosureLine } = await import('../src/config/index.js');
+      expect(disclosureLine()).toMatch(/This call is recorded\.$/);
     });
 
     it('with recording off, no notice is added', async () => {

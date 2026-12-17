@@ -59,7 +59,9 @@ export async function resolveCallerContext(callerPhoneNumber: string): Promise<R
       // only ever has one match to provision.
       if (match) [contact] = await provisionLocalContacts([match]);
     }
-    if (!contact) {
+    // A contact an agent added (contacts.added_by_agent) is only the agent's
+    // word for whose number it is, until the owner approves a call to them.
+    if (!contact || contact.addedByAgent) {
       return { contactId: undefined, greetingContext: undefined };
     }
 

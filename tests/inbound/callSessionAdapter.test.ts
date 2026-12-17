@@ -61,6 +61,10 @@ describe('buildInboundCallSessionOptions', () => {
     expect(options.tools.some((t) => t.name === 'find_my_booking')).toBe(true);
   });
 
+  it('limits how long a call can last, unlike an outbound one', () => {
+    expect(buildOptions().maxCallMs).toBe(10 * 60_000);
+  });
+
   it('uses the Twilio CallSid as callId — no second id is minted', () => {
     const options = buildOptions();
     expect(options.callId).toBe('CA-inbound-1');
@@ -84,6 +88,7 @@ describe('buildInboundCallSessionOptions', () => {
       calendar: fakeCalendar,
       estimatedAudioDoneAt: 12345,
       callerKnown: false,
+      callerVerified: false,
     });
   });
 

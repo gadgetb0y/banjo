@@ -354,6 +354,12 @@ small project. Things worth knowing before you build on it:
   and voicemail text and raw tool arguments as a length. Error messages from vendors can still quote a
   number, and `LOG_TRANSCRIPTS=true` deliberately logs full call text. Treat logs as sensitive.
 - **One call at a time.** The inbound line declines anything arriving while another call is live.
+- **Limits on inbound calls.** A call ends after 10 minutes, a number gets 5 answered calls a day (your
+  contacts get 20), and people not in your contacts get 30 a day between them. If you run a busy booking
+  line, raise them (`INBOUND_MAX_*` in `.env.example`).
+- **An unverified caller ID gets less.** Caller ID can be faked, so a caller whose carrier doesn't fully
+  vouch for the number isn't greeted by name, can't be put through to you, and can't hear or move an
+  existing booking. Banjo offers to pass a message on instead.
 - **It needs a publicly reachable hostname**, because Twilio dials back into it over HTTPS and a
   WebSocket. See the Quickstart, and
   [`docs/spikes/2026-09-21-outbound-registration-worker.md`](docs/spikes/2026-09-21-outbound-registration-worker.md)
