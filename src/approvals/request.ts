@@ -1,6 +1,7 @@
 import { config } from '../config/index.js';
 import type { Contact } from '../contacts/schema.js';
 import type { Task } from '../tasks/schema.js';
+import { withoutInvisibleText } from '../lib/invisibleText.js';
 import { approvalUrl } from './link.js';
 
 /** How long the owner has to approve a call an agent asked for. Unapproved by then, it's cancelled. */
@@ -13,17 +14,9 @@ export function formatLocal(date: Date): string {
   return date.toLocaleString('en-US', { timeZone: config.CALENDAR_TIMEZONE, dateStyle: 'medium', timeStyle: 'short' });
 }
 
-/** Invisible marks that can reorder or hide what's shown: bidi controls, zero-width characters, the BOM. */
-const INVISIBLE_MARKS = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
-
-/** Agent-written text without invisible marks, so it reads as it will be used. */
-export function withoutInvisibleMarks(text: string): string {
-  return text.replace(INVISIBLE_MARKS, '');
-}
-
 /** Agent-written text on one line, so it can't add lines that look like Banjo's own. */
 export function oneLine(text: string): string {
-  return withoutInvisibleMarks(text).replace(/[\r\n\u0085\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return withoutInvisibleText(text).replace(/[\r\n\u0085\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 type ContactShown = Pick<Contact, 'displayName' | 'phoneNumber'> & {

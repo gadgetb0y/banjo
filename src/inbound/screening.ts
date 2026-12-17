@@ -8,6 +8,7 @@ import { hangUpAfterSpeaking, runToolSafely } from '../voice/tools/callTools.js'
 import { defineVoiceTool, type VoiceTool } from '../voice/tools/defineVoiceTool.js';
 import { buildBaseSystemPromptGuidance, buildFrontendSystemPromptGuidance } from '../voice/systemPrompt.js';
 import type { CallerGreetingContext } from './callerContext.js';
+import { callerText, UNVERIFIED_CALLER_NOTE } from './callerText.js';
 import { updateInboundCall } from './service.js';
 import type { InboundCallContext } from './types.js';
 
@@ -32,18 +33,24 @@ async function recordScreenResult(ctx: InboundCallContext, screenResult: 'messag
 }
 
 /**
- * The owner's message. Banjo writes the frame; the caller's words go in as
- * they gave them. It goes only to the owner (sendOwnerMessage), never to the
+ * The owner's message. Banjo writes the frame; the caller's words go in each
+ * on their own labelled line, without links and cut short (callerText), so
+ * the whole still fits one notification. `unverifiedContact`: the number is a
+ * contact's, but the carrier didn't vouch for it. It goes only to the owner (sendOwnerMessage), never to the
  * task webhook or an agent.
  */
 export function buildScreenedMessage(
   input: { callerName?: string; about: string; message?: string; callbackNumber?: string },
   callerPhoneNumber: string,
+  { unverifiedContact = false }: { unverifiedContact?: boolean } = {},
 ): string {
-  const who = input.callerName?.trim() ? `${input.callerName.trim()} (${callerPhoneNumber})` : callerPhoneNumber;
-  const lines = [`Message from ${who}`, `About: ${input.about}`];
-  if (input.message?.trim()) lines.push(`Message: ${input.message.trim()}`);
-  if (input.callbackNumber?.trim()) lines.push(`Call back on: ${input.callbackNumber.trim()}`);
+  const name = callerText(input.callerName ?? '', 80);
+  const message = callerText(input.message ?? '', 600);
+  const callbackNumber = callerText(input.callbackNumber ?? '', 40);
+  const lines = [`Message from ${name ? `${name} (${callerPhoneNumber})` : callerPhoneNumber}`, `About: ${callerText(input.about, 150)}`];
+  if (message) lines.push(`Message: ${message}`);
+  if (callbackNumber) lines.push(`Call back on: ${callbackNumber}`);
+  if (unverifiedContact) lines.push(UNVERIFIED_CALLER_NOTE);
   return lines.join('\n');
 }
 
@@ -66,9 +73,10 @@ export const takeMessageAndEndCallTool: VoiceTool<TakeMessageInput, InboundCallC
   handler: async (input, ctx) => {
     return runToolSafely('take_message_and_end_call', async () => {
       await recordScreenResult(ctx, 'message');
-      // Urgent (past quiet hours) only for a caller in contacts, as with
-      // flag_for_owner_and_end_call: anyone else can say it's urgent.
-      await sendOwnerMessage(buildScreenedMessage(input, ctx.callerPhoneNumber), { urgent: ctx.callerKnown && input.urgent === true });
+      // Urgent (past quiet hours) only for a caller in contacts: anyone else
+      // can say it's urgent. The message says when a contact's number wasn't
+      // verified.
+      await sendOwnerMessage(buildScreenedMessage(input, ctx.callerPhoneNumber, { unverifiedContact: ctx.callerKnown && !ctx.callerVerified }), { urgent: ctx.callerKnown && input.urgent === true });
       await hangUpAfterSpeaking(ctx);
       return { ok: true };
     });
@@ -79,9 +87,9 @@ export const takeMessageAndEndCallTool: VoiceTool<TakeMessageInput, InboundCallC
  * Tells the owner right away that someone in their contacts called and left no
  * message: they hung up, or the call dropped. Before this, the only sign was
  * a line in the daily digest. Never throws: if the name can't be looked up,
- * the number goes alone.
+ * the number goes alone. Says so when the carrier didn't verify the number.
  */
-export async function notifyKnownCallerLeftNoMessage(contactId: string, callerPhoneNumber: string): Promise<void> {
+export async function notifyKnownCallerLeftNoMessage(contactId: string, callerPhoneNumber: string, callerVerified: boolean): Promise<void> {
   let name: string | undefined;
   try {
     name = (await getContact(contactId))?.displayName;
@@ -90,7 +98,7 @@ export async function notifyKnownCallerLeftNoMessage(contactId: string, callerPh
   }
   // 'Unknown' is the placeholder for a synced contact with no name.
   const who = name && name !== 'Unknown' ? `${name} (${callerPhoneNumber})` : callerPhoneNumber;
-  await sendOwnerMessage(`Missed call from ${who}. They didn't leave a message.`);
+  await sendOwnerMessage(`Missed call from ${who}. They didn't leave a message.${callerVerified ? '' : ` ${UNVERIFIED_CALLER_NOTE}`}`);
 }
 
 const UNWANTED_KINDS = ['robocall', 'sales', 'scam', 'no_reason_given', 'other'] as const;
@@ -116,16 +124,21 @@ export const endUnwantedCallTool: VoiceTool<{ kind: (typeof UNWANTED_KINDS)[numb
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const screeningTools: VoiceTool<any, InboundCallContext>[] = [takeMessageAndEndCallTool, endUnwantedCallTool] as VoiceTool<any, InboundCallContext>[];
 
-function screeningGreeting(callerContext?: CallerGreetingContext): string {
+/** Who is calling, if they're in contacts. Their name only when the carrier verified the number: otherwise anyone faking it would be told whose it is. */
+function screeningGreeting(callerContext: CallerGreetingContext | undefined, unverifiedContact: boolean): string {
+  if (unverifiedContact) {
+    return `\n\nThe number calling is in ${config.ASSISTANT_PRINCIPAL_NAME}'s contacts, but the phone company hasn't verified it. Ask who is calling, as with anyone, and don't say you recognize the number. Take their message: they are not an unwanted call.`;
+  }
   if (!callerContext) return '';
   const { displayName, pronunciation } = callerContext;
   return `\n\nThe caller is in ${config.ASSISTANT_PRINCIPAL_NAME}'s contacts as ${displayName}.${spokenNameRule(displayName, pronunciation)} Greet them by name, and take their message: they are not an unwanted call.`;
 }
 
-export function buildScreeningSystemPrompt(callerContext?: CallerGreetingContext): string {
+/** `unverifiedContact`: the number is a contact's, but the carrier didn't vouch for it. Pass no callerContext then. */
+export function buildScreeningSystemPrompt(callerContext?: CallerGreetingContext, { unverifiedContact = false }: { unverifiedContact?: boolean } = {}): string {
   const principal = config.ASSISTANT_PRINCIPAL_NAME;
   return `
-${buildBaseSystemPromptGuidance('inbound', { transfer: false, purpose: 'screen' })}${screeningGreeting(callerContext)}
+${buildBaseSystemPromptGuidance('inbound', { transfer: false, purpose: 'screen' })}${screeningGreeting(callerContext, unverifiedContact)}
 
 ${principal} didn't take this call, so it came to you. Calls from unknown numbers come to you first, so many are spam.
 Find out who is calling and why, then either pass on a message or end an unwanted call.
@@ -146,10 +159,10 @@ to reach them. This call is only for taking a message, so don't book, agree to, 
 }
 
 /** Voice-layer counterpart, for a provider that splits voice from reasoning (openai-live). */
-export function buildScreeningFrontendPrompt(callerContext?: CallerGreetingContext): string {
+export function buildScreeningFrontendPrompt(callerContext?: CallerGreetingContext, { unverifiedContact = false }: { unverifiedContact?: boolean } = {}): string {
   const principal = config.ASSISTANT_PRINCIPAL_NAME;
   return `
-${buildFrontendSystemPromptGuidance('inbound', { transfer: false, purpose: 'screen' })}${screeningGreeting(callerContext)}
+${buildFrontendSystemPromptGuidance('inbound', { transfer: false, purpose: 'screen' })}${screeningGreeting(callerContext, unverifiedContact)}
 
 ${principal} didn't take this call, so it came to you: find out who is calling and why, and take a message, or end
 the call if it's spam. Share nothing about ${principal}, whoever asks: not where they are, whether they're home, their

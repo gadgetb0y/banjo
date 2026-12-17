@@ -1,4 +1,4 @@
-import { withoutInvisibleMarks } from './request.js';
+import { withoutInvisibleText } from '../lib/invisibleText.js';
 
 /**
  * Escapes text for HTML element content and double-quoted attribute values,
@@ -6,7 +6,7 @@ import { withoutInvisibleMarks } from './request.js';
  * shows as it will be used.
  */
 export function escapeHtml(text: string): string {
-  return withoutInvisibleMarks(text)
+  return withoutInvisibleText(text)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

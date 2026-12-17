@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { recordTaskOutcome } from '../../tasks/service.js';
 import type { Task } from '../../tasks/schema.js';
+import type { McpRole } from '../role.js';
 
 const confirmedOutcomeSchema = z.object({
   kind: z.literal('confirmed'),
@@ -53,12 +54,16 @@ export const recordTaskOutcomeInputSchema = z.object({
  * (typically an ONLINE booking done via browser automation) into the same
  * task history as phone-call tasks, so get_task_status / list_recent_tasks
  * stay a complete record regardless of channel.
+ *
+ * Nothing checks that the booking exists, so one recorded with the agent key is
+ * marked as the agent's: otherwise it reads as the owner's own record.
  */
-export async function recordTaskOutcomeHandler(input: z.infer<typeof recordTaskOutcomeInputSchema>): Promise<Task> {
+export async function recordTaskOutcomeHandler(input: z.infer<typeof recordTaskOutcomeInputSchema>, ctx: { role: McpRole }): Promise<Task> {
   return recordTaskOutcome({
     contactId: input.contactId,
     goalDescription: input.goalDescription,
     outcome: input.outcome,
     calendarEventId: input.calendarEventId,
+    requestedByAgent: ctx.role === 'agent',
   });
 }

@@ -9,6 +9,7 @@ import { combineDateTimeToIso, hangUpAfterSpeaking, runToolSafely } from '../voi
 import { defineVoiceTool, toToolDefinition, type VoiceTool } from '../voice/tools/defineVoiceTool.js';
 import type { ToolDefinition } from '../voice/types.js';
 import { businessHoursFromConfig, intersectWithBusinessHours, isWithinBusinessHours } from './businessHours.js';
+import { callerText, UNVERIFIED_CALLER_NOTE } from './callerText.js';
 import { ActiveBookingConflictError, createBooking, E164_PATTERN, findActiveBookingForCaller, supersedeBooking } from './service.js';
 import type { InboundCallContext } from './types.js';
 
@@ -34,6 +35,24 @@ const CALLER_ID_UNAVAILABLE_FAILURE = {
   ok: false as const,
   error: 'caller_id_unavailable' as const,
   message: "Your caller ID isn't available, so a booking can't be made or managed on this line. Please call from a number that isn't blocked or withheld.",
+};
+
+/** For a message to the owner about a number that matches a contact, but that the carrier didn't vouch for. */
+function unverifiedContactNote(ctx: InboundCallContext): string {
+  return ctx.callerKnown && !ctx.callerVerified ? ` (${UNVERIFIED_CALLER_NOTE})` : '';
+}
+
+/**
+ * Caller ID is all that says whose booking it is, and it can be faked. So a
+ * booking is looked up, moved or described only for a number the carrier
+ * fully vouches for (ctx.callerVerified); anyone else is passed to the owner.
+ */
+const CALLER_ID_UNVERIFIED_FAILURE = {
+  ok: false as const,
+  error: 'caller_id_unverified' as const,
+  message:
+    "The phone company hasn't verified this caller's number, so an existing booking can't be looked up, described or changed on this call. " +
+    "Don't say whether there is one. Offer to pass on what they need, and call flag_for_owner_and_end_call with it.",
 };
 
 /**
@@ -170,7 +189,7 @@ export const bookAppointmentTool: VoiceTool<
 > = defineVoiceTool({
   name: 'book_appointment',
   description:
-    'Lock in a new appointment once a specific time has been agreed with the caller. Fails with "already_has_active_booking" if this caller already has one — offer reschedule_booking instead of retrying. Fails with "outside_business_hours" or "slot_unavailable" if the time does not work; offer a different time rather than retrying the same one. Fails with "in_the_past" or "beyond_lookahead_window" if the requested date is out of the bookable range; offer a different date. Fails with "caller_id_unavailable" if the caller\'s number is blocked/withheld — this line cannot take a booking without a real caller ID.',
+    'Lock in a new appointment once a specific time has been agreed with the caller. Fails with "already_has_active_booking" if this caller already has one — offer reschedule_booking instead of retrying. Fails with "outside_business_hours" or "slot_unavailable" if the time does not work; offer a different time rather than retrying the same one. Fails with "in_the_past" or "beyond_lookahead_window" if the requested date is out of the bookable range; offer a different date. Fails with "caller_id_unavailable" if the caller\'s number is blocked/withheld — this line cannot take a booking without a real caller ID. Fails with "caller_id_unverified" if this number already has a booking but the phone company has not verified it.',
   schema: z.object({
     date: z.string().describe('The agreed appointment date, e.g. "2026-08-11".'),
     time: z.string().describe(`The agreed time of day, e.g. "14:30" (24h) or "2:30pm", in ${config.CALENDAR_TIMEZONE} local time.`),
@@ -191,6 +210,7 @@ export const bookAppointmentTool: VoiceTool<
 
       const existing = await findActiveBookingForCaller(ctx.callerPhoneNumber);
       if (existing) {
+        if (!ctx.callerVerified) return CALLER_ID_UNVERIFIED_FAILURE;
         return {
           ok: false,
           error: 'already_has_active_booking' as const,
@@ -212,12 +232,14 @@ export const bookAppointmentTool: VoiceTool<
       // never accepted as a model-supplied argument — same reasoning as
       // confirm_appointment's idempotencyKey (see voice/tools/callTools.ts).
       const idempotencyKey = `inbound-book:${ctx.inboundCallId}`;
+      const purpose = callerText(input.purpose, 150);
+      const callerName = callerText(input.callerName, 80);
       const result = await ctx.calendar.createEventIdempotent({
         idempotencyKey,
         start: startUtcIso,
         durationMinutes,
-        summary: input.purpose,
-        description: `Booked by ${input.callerName} via phone.`,
+        summary: purpose,
+        description: `Booked by ${callerName} via phone.`,
       });
 
       let booking;
@@ -228,8 +250,8 @@ export const bookAppointmentTool: VoiceTool<
           calendarEventId: result.eventId,
           confirmedStart: result.confirmedStart,
           durationMinutes,
-          purpose: input.purpose,
-          callerName: input.callerName,
+          purpose,
+          callerName,
         });
       } catch (err) {
         if (err instanceof ActiveBookingConflictError) {
@@ -240,6 +262,7 @@ export const bookAppointmentTool: VoiceTool<
           // the same caller and lost. Re-fetch whichever booking actually
           // won so the caller still gets its real details, and report the
           // same shape the pre-check branch above already returns.
+          if (!ctx.callerVerified) return CALLER_ID_UNVERIFIED_FAILURE;
           const winner = await findActiveBookingForCaller(ctx.callerPhoneNumber);
           return {
             ok: false,
@@ -259,7 +282,7 @@ export const bookAppointmentTool: VoiceTool<
       // caller hanging up before ever hearing the confirmation they're
       // actually waiting for.
       sendOwnerMessage(
-        `New inbound booking: ${booking.confirmedStart.toLocaleString('en-US', { timeZone: config.CALENDAR_TIMEZONE })} (${booking.durationMinutes} min) — ${booking.purpose}. Caller: ${ctx.callerPhoneNumber}.`,
+        `New inbound booking: ${booking.confirmedStart.toLocaleString('en-US', { timeZone: config.CALENDAR_TIMEZONE })} (${booking.durationMinutes} min) — ${booking.purpose}. Caller: ${ctx.callerPhoneNumber}.${unverifiedContactNote(ctx)}`,
       ).catch((err) => log.error({ err }, 'book_appointment: sendOwnerMessage failed'));
 
       return { ok: true, confirmedStart: formatStartForModel(booking.confirmedStart) };
@@ -274,10 +297,11 @@ export const bookAppointmentTool: VoiceTool<
 export const findMyBookingTool: VoiceTool<Record<string, never>, InboundCallContext> = defineVoiceTool({
   name: 'find_my_booking',
   description:
-    "Look up the current caller's own active booking, if any. Takes no arguments — it always looks up whoever is calling right now. The result includes callerName, the name already on file from when the booking was made — read it back to the caller to confirm identity rather than asking them to restate their name.",
+    "Look up the current caller's own active booking, if any. Takes no arguments — it always looks up whoever is calling right now. The result includes callerName, the name already on file from when the booking was made — read it back to the caller to confirm identity rather than asking them to restate their name. Fails with \"caller_id_unverified\" if the phone company has not verified the caller's number.",
   schema: z.object({}),
   handler: async (_input, ctx) => {
     return runToolSafely('find_my_booking', async () => {
+      if (!ctx.callerVerified) return CALLER_ID_UNVERIFIED_FAILURE;
       const booking = await findActiveBookingForCaller(ctx.callerPhoneNumber);
       if (!booking) return { found: false };
       return {
@@ -297,7 +321,7 @@ export const findMyBookingTool: VoiceTool<Record<string, never>, InboundCallCont
 export const rescheduleBookingTool: VoiceTool<{ date: string; time: string }, InboundCallContext> = defineVoiceTool({
   name: 'reschedule_booking',
   description:
-    "Move the current caller's own active booking to a new date/time. The name on the booking carries over automatically — do not ask the caller for their name again. Fails with \"no_active_booking\" if they don't have one — direct them to book_appointment instead. Fails with \"outside_business_hours\" or \"slot_unavailable\" if the new time does not work; their original booking is left untouched in that case. Fails with \"in_the_past\" or \"beyond_lookahead_window\" if the requested date is out of the bookable range; their original booking is left untouched in that case too. Fails with \"caller_id_unavailable\" if the caller's number is blocked/withheld — this line cannot look up or manage a booking without a real caller ID.",
+    "Move the current caller's own active booking to a new date/time. The name on the booking carries over automatically — do not ask the caller for their name again. Fails with \"no_active_booking\" if they don't have one — direct them to book_appointment instead. Fails with \"outside_business_hours\" or \"slot_unavailable\" if the new time does not work; their original booking is left untouched in that case. Fails with \"in_the_past\" or \"beyond_lookahead_window\" if the requested date is out of the bookable range; their original booking is left untouched in that case too. Fails with \"caller_id_unavailable\" if the caller's number is blocked/withheld — this line cannot look up or manage a booking without a real caller ID. Fails with \"caller_id_unverified\" if the phone company has not verified the number.",
   schema: z.object({
     date: z.string().describe('The new date for the appointment, e.g. "2026-08-12".'),
     time: z.string().describe(`The new time of day, e.g. "15:00" (24h) or "3pm", in ${config.CALENDAR_TIMEZONE} local time.`),
@@ -307,6 +331,7 @@ export const rescheduleBookingTool: VoiceTool<{ date: string; time: string }, In
       // Same reasoning as book_appointment's guard above — checked first,
       // before any calendar or DB call.
       if (!E164_PATTERN.test(ctx.callerPhoneNumber)) return CALLER_ID_UNAVAILABLE_FAILURE;
+      if (!ctx.callerVerified) return CALLER_ID_UNVERIFIED_FAILURE;
 
       const existing = await findActiveBookingForCaller(ctx.callerPhoneNumber);
       if (!existing) {
@@ -396,9 +421,10 @@ export const flagForOwnerAndEndCallTool: VoiceTool<{ reason: string }, InboundCa
   endsCall: true,
   handler: async (input, ctx) => {
     return runToolSafely('flag_for_owner_and_end_call', async () => {
-      // Urgent (past quiet hours) only for a caller in contacts: an unknown
-      // caller who gets flagged is as likely a robocall as anything else.
-      await sendOwnerMessage(`Inbound call from ${ctx.callerPhoneNumber} needs your attention: ${input.reason}`, { urgent: ctx.callerKnown });
+      // Urgent (past quiet hours) only for a caller in contacts whose number
+      // the carrier vouches for: an unknown caller who gets flagged is as
+      // likely a robocall as anything else, and a number can be faked.
+      await sendOwnerMessage(`Inbound call from ${ctx.callerPhoneNumber} needs your attention: ${callerText(input.reason, 600)}${unverifiedContactNote(ctx)}`, { urgent: ctx.callerKnown && ctx.callerVerified });
       await hangUpAfterSpeaking(ctx);
       return { ok: true };
     });
@@ -421,7 +447,7 @@ export const inboundToolDefinitions: ToolDefinition[] = inboundTools.map(toToolD
 /** transfer_to_owner for inbound calls (#7): no task to record, so the owner is told who is coming through. */
 export const inboundTransferToOwnerTool = defineTransferTool<InboundCallContext>({
   async onTransferred(input, ctx) {
-    await sendOwnerMessage(`Transferring inbound caller ${ctx.callerPhoneNumber} to you — ${input.reason}`);
+    await sendOwnerMessage(`Transferring inbound caller ${ctx.callerPhoneNumber} to you — ${callerText(input.reason)}`);
   },
 });
 

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CalendarProvider, CreateEventResult } from '../../src/calendar/types.js';
 import type { TelephonyProvider } from '../../src/telephony/providers/types.js';
 
@@ -33,6 +33,9 @@ async function clearTables() {
 }
 
 beforeEach(clearTables);
+// Before the date booked below: confirm_appointment refuses a time in the past.
+beforeEach(() => void vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-09-01T12:00:00.000Z') }));
+afterEach(() => void vi.useRealTimers());
 // Leave the shared banjo_test database as this file found it: other suites
 // (e.g. tests/googleContacts/reconcile.test.ts) only clear `contacts` in their
 // own setup, and a task left behind here makes that delete fail on its

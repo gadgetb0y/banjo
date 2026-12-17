@@ -89,6 +89,14 @@ vi.mock('../src/inbound/callerContext.js', () => ({
   resolveCallerContext: (callerPhoneNumber: string) => resolveCallerContext(callerPhoneNumber),
 }));
 
+// Same reason again: the limits count rows in the real DB.
+const inboundLimitReached = vi.fn(async (_caller: { callerPhoneNumber: string; contactId?: string }) => undefined as 'caller' | 'unknown_callers' | undefined);
+const alertUnknownCallersLimit = vi.fn(async () => {});
+vi.mock('../src/inbound/limits.js', () => ({
+  inboundLimitReached: (caller: { callerPhoneNumber: string; contactId?: string }) => inboundLimitReached(caller),
+  alertUnknownCallersLimit: () => alertUnknownCallersLimit(),
+}));
+
 // Same reason: the recent-calls lookup (#129) would hit the real DB.
 const recentOutboundCalls = vi.fn(async (_contactId: string) => [] as unknown[]);
 vi.mock('../src/inbound/recentCalls.js', async (importOriginal) => ({
@@ -226,6 +234,27 @@ describe('POST /telephony/twilio/inbound', () => {
     expect(sessionStart).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['caller', 0],
+    ['unknown_callers', 1],
+  ] as const)('declines a call over the %s limit, and frees the line', async (limit, alerts) => {
+    config.INBOUND_BOOKING_ENABLED = true;
+    inboundLimitReached.mockResolvedValueOnce(limit);
+
+    const res = await app.request('/telephony/twilio/inbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Twilio-Signature': 'valid-signature' },
+      body: inboundWebhookBody({ CallSid: 'CA-inbound-5', From: '+15555550199' }),
+    });
+
+    expect(inboundLimitReached).toHaveBeenCalledWith({ callerPhoneNumber: '+15555550199', contactId: undefined });
+    expect(await res.text()).toContain('<Reject');
+    expect(unregisterInboundCall).toHaveBeenCalledWith('CA-inbound-5');
+    expect(createInboundCall).not.toHaveBeenCalled();
+    expect(sessionStart).not.toHaveBeenCalled();
+    expect(alertUnknownCallersLimit).toHaveBeenCalledTimes(alerts);
+  });
+
   it('does not await session.start() before responding — the HTTP response must not block on the whole call', async () => {
     config.INBOUND_BOOKING_ENABLED = true;
     isAnyCallActive.mockReturnValue(false);
@@ -305,16 +334,49 @@ describe('POST /telephony/twilio/twiml', () => {
 });
 
 describe('inbound transfer is limited to recognized callers (#66)', () => {
-  async function answer(contactId: string | undefined) {
-    resolveCallerContext.mockResolvedValueOnce({ contactId, greetingContext: undefined } as never);
+  async function answer(contactId: string | undefined, overrides: Record<string, string> = { StirVerstat: 'TN-Validation-Passed-A' }) {
+    const greetingContext = contactId ? { displayName: 'Robin Vale', pronunciation: null, relationshipTier: 'friend', isFrequent: false } : undefined;
+    resolveCallerContext.mockResolvedValueOnce({ contactId, greetingContext } as never);
     await app.request('/telephony/twilio/inbound', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Twilio-Signature': 'valid-signature' },
-      body: inboundWebhookBody(),
+      body: inboundWebhookBody(overrides),
     });
     const opts = sessionOptions.mock.calls.at(-1)![0];
     return { tools: opts.tools.map((t) => t.name), prompt: opts.systemPrompt };
   }
+
+  it("offers no transfer, and no greeting by name, when the carrier didn't fully verify the caller ID", async () => {
+    config.INBOUND_BOOKING_ENABLED = true;
+    config.TRANSFER_ENABLED = true;
+    config.TRANSFER_TO_PHONE_NUMBER = '+15557654321';
+    try {
+      expect((await answer('contact-1')).prompt).toContain('Robin Vale');
+      for (const overrides of [{}, { StirVerstat: 'TN-Validation-Passed-B' }, { StirVerstat: 'TN-Validation-Failed-A' }]) {
+        const spoofable = await answer('contact-1', overrides as Record<string, string>);
+        expect(spoofable.tools).not.toContain('transfer_to_owner');
+        expect(spoofable.prompt).not.toContain('transfer_to_owner');
+        expect(spoofable.prompt).not.toContain('Robin Vale');
+      }
+    } finally {
+      config.TRANSFER_ENABLED = false;
+      config.INBOUND_BOOKING_ENABLED = false;
+    }
+  });
+
+  it("screening: doesn't name a contact the carrier didn't verify, but still takes their message", async () => {
+    config.INBOUND_BOOKING_ENABLED = true;
+    config.INBOUND_MODE = 'screen';
+    try {
+      expect((await answer('contact-1')).prompt).toContain('Robin Vale');
+      const { prompt } = await answer('contact-1', {});
+      expect(prompt).not.toContain('Robin Vale');
+      expect(prompt).toContain('not an unwanted call');
+    } finally {
+      config.INBOUND_MODE = 'booking';
+      config.INBOUND_BOOKING_ENABLED = false;
+    }
+  });
 
   it('offers transfer_to_owner to a caller found in contacts, and not to an unknown one', async () => {
     config.INBOUND_BOOKING_ENABLED = true;

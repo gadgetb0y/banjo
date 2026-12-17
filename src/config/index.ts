@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { z } from 'zod';
+import { saysRecordingNotice } from '../lib/recordingNotice.js';
 
 /**
  * Twilio (and telephony generally) requires E.164 — a leading `+`, no
@@ -309,6 +310,14 @@ const envSchema = z
     INBOUND_SCREEN_DIGEST_HOUR: z
       .preprocess((v) => (v === '' ? undefined : v), z.union([z.literal('off'), z.coerce.number().int().min(0).max(23)]).default(20))
       .transform((v) => (v === 'off' ? undefined : v)),
+    // Limits on answered inbound calls (src/inbound/limits.ts): anyone can
+    // dial the number, and each call costs money and holds the only line.
+    // Banjo says goodbye and hangs up at the first; past either of the others,
+    // in any rolling 24 hours, a call gets a busy signal. A contact gets four
+    // times the per-caller limit, and doesn't count toward the unknown one.
+    INBOUND_MAX_CALL_MINUTES: z.coerce.number().int().min(1).default(10),
+    INBOUND_MAX_CALLS_PER_CALLER_PER_DAY: z.coerce.number().int().min(1).default(5),
+    INBOUND_MAX_UNKNOWN_CALLS_PER_DAY: z.coerce.number().int().min(1).default(30),
     // Comma-separated day-of-week numbers a caller can book into, 0 (Sunday)
     // through 6 (Saturday) — matches the numbering Date#getUTCDay() and
     // src/lib/timezone.ts's getZonedParts().weekday both already use, so
@@ -505,17 +514,15 @@ const envSchema = z
 
 export const config = envSchema.parse(process.env);
 
-/** A recording notice, as a word: "recorded", "recording". Shared with session/callSession.ts, which starts recording once Banjo has said it. */
-export const RECORDING_NOTICE = /\brecord(ed|ing)?\b/i;
-
 /**
  * DISCLOSURE_LINE with {name} filled in — the sentence every outbound call
  * opens with. With RECORD_CALLS on it also carries a recording notice, added
- * here unless the owner's wording already has one (#8).
+ * here unless the owner's wording already has one (#8), judged by the same
+ * check that starts the recording (lib/recordingNotice.ts).
  */
 export function disclosureLine(): string {
   const line = disclosureLineWithoutNotice();
-  return config.RECORD_CALLS && !RECORDING_NOTICE.test(line) ? `${line} This call is recorded.` : line;
+  return config.RECORD_CALLS && !saysRecordingNotice(line) ? `${line} This call is recorded.` : line;
 }
 
 /** DISCLOSURE_LINE with {name} filled in, without the recording notice disclosureLine() may add. */

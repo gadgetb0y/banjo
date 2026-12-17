@@ -1,3 +1,4 @@
+import { config } from '../config/index.js';
 import { logger } from '../lib/logger.js';
 import type { CalendarProvider } from '../calendar/types.js';
 import type { CallSessionOptions } from '../session/callSession.js';
@@ -24,10 +25,12 @@ export function buildInboundCallSessionOptions(params: {
   frontendSystemPrompt?: string;
   /** Whether this caller may be transferred to the principal (#66): a recognized contact. */
   transferAllowed: boolean;
+  /** Whether the carrier fully vouches for the caller ID (isFullyAttested). Unverified if left out. */
+  callerVerified?: boolean;
   /** INBOUND_MODE=screen: take a message or end an unwanted call, with no booking or transfer tools. */
   screening?: boolean;
 }): CallSessionOptions<InboundCallContext> {
-  const { inboundCall, callerPhoneNumber, telephony, calendar, systemPrompt, frontendSystemPrompt, transferAllowed, screening = false } = params;
+  const { inboundCall, callerPhoneNumber, telephony, calendar, systemPrompt, frontendSystemPrompt, transferAllowed, callerVerified = false, screening = false } = params;
   // The call's row as of its end, for notifyIfTerminal below.
   let finishedCall: InboundCall | undefined;
 
@@ -42,6 +45,7 @@ export function buildInboundCallSessionOptions(params: {
     frontendSystemPrompt,
     tools: screening ? screeningTools : inboundToolsFor({ transferAllowed }),
     greetOnConnect: true,
+    maxCallMs: config.INBOUND_MAX_CALL_MINUTES * 60_000,
 
     async beginCall() {
       // The call already exists by the time this runs — it was registered
@@ -58,6 +62,7 @@ export function buildInboundCallSessionOptions(params: {
         callId: inboundCall.twilioCallSid,
         callerPhoneNumber,
         callerKnown: !!inboundCall.contactId,
+        callerVerified,
         telephony,
         calendar,
         estimatedAudioDoneAt,
@@ -125,7 +130,7 @@ export function buildInboundCallSessionOptions(params: {
       // result but 'message' counts: a contact is never an unwanted caller,
       // but one who says nothing can still be ended as one.
       if (screening && inboundCall.contactId && finishedCall && finishedCall.screenResult !== 'message') {
-        await notifyKnownCallerLeftNoMessage(inboundCall.contactId, callerPhoneNumber);
+        await notifyKnownCallerLeftNoMessage(inboundCall.contactId, callerPhoneNumber, callerVerified);
       }
       // Nothing else to send: inbound has no call-level "outcome" notification the way
       // outbound's buildOutcomeSummary/createNotificationChannel does. Each

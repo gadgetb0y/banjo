@@ -30,7 +30,7 @@ vi.mock('../../src/voice/factory.js', () => ({
   createVoiceAIProvider: () => fakeVoiceAI,
 }));
 
-const { CallSession, openingLineCue } = await import('../../src/session/callSession.js');
+const { CALL_LIMIT_GOODBYE, CallSession, openingLineCue } = await import('../../src/session/callSession.js');
 const { logger } = await import('../../src/lib/logger.js');
 
 function makeFakeTelephony() {
@@ -2392,6 +2392,86 @@ describe('CallSession: a barge-in around the recording notice (#71)', () => {
     }
   });
 
+  /** A recorded call, and Banjo's lines on it. */
+  async function recordedCall() {
+    const telephony = makeFakeTelephony();
+    const startRecording = vi.fn(async () => ({ recordingId: 'RE1' }));
+    await new CallSession({ ...makeFakeCallSessionOptions({ ...telephony.provider, startRecording }), recordCalls: true }).start();
+    const emit = (event: VoiceAIEvent) => voiceAIEmitter.emit('event', event);
+    return {
+      startRecording,
+      emit,
+      speak: (ms: number) => emit({ type: 'audio_chunk', chunk: { data: Buffer.alloc(ms * 8), sampleRate: 8000 } }),
+      say: (text: string) => emit({ type: 'transcript', role: 'assistant', text, isFinal: true }),
+    };
+  }
+  const NOTICE = "Hi, I'm an AI assistant. This call is recorded.";
+
+  it('never starts on a notice they talked over while it was still being written: its text arrives after the cut', async () => {
+    vi.useFakeTimers();
+    try {
+      const { startRecording, emit, speak, say } = await recordedCall();
+      speak(1000);
+      emit({ type: 'interrupted' }); // the phone's queue is flushed here
+      say(NOTICE); // OpenAI still sends a cancelled line's whole text
+      emit({ type: 'turn_end' });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(startRecording).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('starts once Banjo says the notice again in full after that', async () => {
+    vi.useFakeTimers();
+    try {
+      const { startRecording, emit, speak, say } = await recordedCall();
+      speak(1000);
+      emit({ type: 'interrupted' });
+      say(NOTICE);
+      emit({ type: 'turn_end' });
+      speak(3000);
+      say(NOTICE);
+      emit({ type: 'turn_end' });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(startRecording).not.toHaveBeenCalled(); // still inside the margin
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(startRecording).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('still starts when they were talking before Banjo began its line', async () => {
+    vi.useFakeTimers();
+    try {
+      const { startRecording, emit, speak, say } = await recordedCall();
+      emit({ type: 'interrupted' }); // "Hello?"
+      emit({ type: 'transcript', role: 'user', text: 'Hello?', isFinal: true });
+      speak(3000);
+      say(NOTICE);
+      emit({ type: 'turn_end' });
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(startRecording).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never starts on a line that says the call isn't recorded", async () => {
+    vi.useFakeTimers();
+    try {
+      const { startRecording, emit, speak, say } = await recordedCall();
+      speak(1000);
+      say("No, this call isn't recorded.");
+      emit({ type: 'turn_end' });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(startRecording).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   async function bargeInAt(text: string, turnMs: number, atMs: number) {
     const telephony = makeFakeTelephony();
     const startRecording = vi.fn(async () => ({ recordingId: 'RE1' }));
@@ -2453,6 +2533,94 @@ describe('CallSession: a barge-in around the recording notice (#71)', () => {
     }
   });
 
+});
+
+describe('CallSession: maxCallMs ends a call that goes on too long', () => {
+  beforeEach(() => {
+    voiceAIEmitter.removeAllListeners('event');
+  });
+  const emit = (event: VoiceAIEvent) => voiceAIEmitter.emit('event', event);
+
+  async function limitedCall(tools: CallSessionOptions['tools'] = [], connected = true) {
+    const telephony = makeFakeTelephony();
+    const options = { ...makeFakeCallSessionOptions(telephony.provider), tools, maxCallMs: 60_000 };
+    await new CallSession(options).start();
+    if (connected) telephony.emit({ callId: callAttempt.id, type: 'connected', meta: { providerCallId: 'CA-fake-sid', from: '', to: '' } as never });
+    return { telephony, options };
+  }
+
+  it('says a fixed goodbye, then hangs up, even if they never stop talking', async () => {
+    vi.useFakeTimers();
+    try {
+      const { telephony, options } = await limitedCall();
+      for (let i = 0; i < 5; i++) {
+        emit({ type: 'transcript', role: 'user', text: 'And another thing.', isFinal: true });
+        emit({ type: 'transcript', role: 'assistant', text: 'Sure.', isFinal: true });
+        emit({ type: 'turn_end' });
+        await vi.advanceTimersByTimeAsync(11_900);
+      }
+      expect(fakeVoiceAI.sayVerbatim).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fakeVoiceAI.sayVerbatim).toHaveBeenCalledWith(CALL_LIMIT_GOODBYE);
+      expect(telephony.provider.hangUp).not.toHaveBeenCalled();
+      emit({ type: 'interrupted' }); // they talk over it
+      await vi.advanceTimersByTimeAsync(100);
+      expect(telephony.provider.hangUp).toHaveBeenCalledTimes(1);
+      expect(options.onStatusChange).toHaveBeenCalledWith(expect.objectContaining({ kind: 'ended', reason: 'call_limit' }));
+      expect(options.onFailure).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ends a call whose audio never connected without trying to speak', async () => {
+    vi.useFakeTimers();
+    try {
+      const { telephony } = await limitedCall([], false);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fakeVoiceAI.sayVerbatim).not.toHaveBeenCalled();
+      expect(telephony.provider.hangUp).toHaveBeenCalledTimes(1);
+      expect(fakeVoiceAI.disconnect).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves a transfer already under way to finish', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (r: unknown) => void;
+      const handler = vi.fn(() => new Promise((resolve) => (finish = resolve)));
+      const { telephony } = await limitedCall([
+        { name: 'transfer_to_owner', description: 'test-only', schema: z.object({}), handler, endsCall: true, handlerBudgetMs: 60_000 },
+      ]);
+      await vi.advanceTimersByTimeAsync(50_000);
+      emit({ type: 'tool_call', call: { id: 't1', name: 'transfer_to_owner', arguments: {} } });
+      emit({ type: 'turn_end' });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(handler).toHaveBeenCalled();
+      expect(fakeVoiceAI.sayVerbatim).not.toHaveBeenCalled();
+      expect(telephony.provider.hangUp).not.toHaveBeenCalled();
+      finish({ ok: false }); // it failed: the call is Banjo's again, and over its limit
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(fakeVoiceAI.sayVerbatim).toHaveBeenCalledWith(CALL_LIMIT_GOODBYE);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does nothing once the call has ended by itself', async () => {
+    vi.useFakeTimers();
+    try {
+      const { telephony } = await limitedCall();
+      telephony.emit({ callId: callAttempt.id, type: 'ended', reason: 'stop' });
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(fakeVoiceAI.sayVerbatim).not.toHaveBeenCalled();
+      expect(telephony.provider.hangUp).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('CallSession: call ends while the voice AI is still connecting (#79)', () => {
