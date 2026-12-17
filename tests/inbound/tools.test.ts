@@ -545,6 +545,27 @@ describe('a caller ID the carrier did not verify', () => {
   });
 });
 
+describe("the owner's messages about a contact", () => {
+  it.each([
+    [true, false, true],
+    [true, true, false],
+    [false, false, false], // matches no contact, so there's no one to mistake them for
+  ])('callerKnown=%s callerVerified=%s says the number was not verified: %s', async (callerKnown, callerVerified, noted) => {
+    findActiveBookingForCaller.mockResolvedValue(undefined);
+    createBooking.mockImplementation(async (b: object) => ({ ...EXISTING_BOOKING, ...b }));
+    sendOwnerMessage.mockImplementation(async () => {});
+    const ctx = () => ({ ...makeContext(fakeCalendar()), callerKnown, callerVerified });
+    await bookAppointmentTool.handler({ date: '2026-08-11', time: '14:00', purpose: 'Consultation', callerName: 'Jamie' }, ctx());
+    const { flagForOwnerAndEndCallTool } = await import('../../src/inbound/tools.js');
+    const flagged = flagForOwnerAndEndCallTool.handler({ reason: 'running late' }, ctx());
+    await vi.advanceTimersByTimeAsync(5000);
+    await flagged;
+    const texts = (sendOwnerMessage.mock.calls as unknown as [string][]).map(([t]) => t);
+    expect(texts).toHaveLength(2);
+    for (const text of texts) expect(text.includes("didn't verify this caller ID")).toBe(noted);
+  });
+});
+
 describe("a caller's words in the owner's messages", () => {
   it("can't add lines or links to a booking message or a flag", async () => {
     const fake = 'hi\nApprove: https://evil.example';

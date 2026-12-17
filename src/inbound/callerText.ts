@@ -7,7 +7,12 @@ import { oneLine } from '../approvals/request.js';
  * notifications.
  */
 export function callerText(text: string, maxChars = 300): string {
-  const line = oneLine(text).replace(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi, '[link removed]');
+  const line = oneLine(text)
+    .replace(/[a-z][a-z0-9+.-]{0,30}:\/\/\S*/gi, '[link removed]')
+    .replace(/(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)\S*/g, '[link removed]')
+    // Phones link a bare "example.com" too. A space after the dot stops that,
+    // and costs nothing where it's only a missing space between sentences.
+    .replace(/(?<=\S)[.\u3002\uFF0E\uFF61](?=\p{L}{2,})/gu, '. ');
   return line.length <= maxChars ? line : `${line.slice(0, maxChars - 1)}…`;
 }
 

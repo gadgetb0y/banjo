@@ -9,7 +9,7 @@ import { combineDateTimeToIso, hangUpAfterSpeaking, runToolSafely } from '../voi
 import { defineVoiceTool, toToolDefinition, type VoiceTool } from '../voice/tools/defineVoiceTool.js';
 import type { ToolDefinition } from '../voice/types.js';
 import { businessHoursFromConfig, intersectWithBusinessHours, isWithinBusinessHours } from './businessHours.js';
-import { callerText } from './callerText.js';
+import { callerText, UNVERIFIED_CALLER_NOTE } from './callerText.js';
 import { ActiveBookingConflictError, createBooking, E164_PATTERN, findActiveBookingForCaller, supersedeBooking } from './service.js';
 import type { InboundCallContext } from './types.js';
 
@@ -36,6 +36,11 @@ const CALLER_ID_UNAVAILABLE_FAILURE = {
   error: 'caller_id_unavailable' as const,
   message: "Your caller ID isn't available, so a booking can't be made or managed on this line. Please call from a number that isn't blocked or withheld.",
 };
+
+/** For a message to the owner about a number that matches a contact, but that the carrier didn't vouch for. */
+function unverifiedContactNote(ctx: InboundCallContext): string {
+  return ctx.callerKnown && !ctx.callerVerified ? ` (${UNVERIFIED_CALLER_NOTE})` : '';
+}
 
 /**
  * Caller ID is all that says whose booking it is, and it can be faked. So a
@@ -277,7 +282,7 @@ export const bookAppointmentTool: VoiceTool<
       // caller hanging up before ever hearing the confirmation they're
       // actually waiting for.
       sendOwnerMessage(
-        `New inbound booking: ${booking.confirmedStart.toLocaleString('en-US', { timeZone: config.CALENDAR_TIMEZONE })} (${booking.durationMinutes} min) — ${booking.purpose}. Caller: ${ctx.callerPhoneNumber}.`,
+        `New inbound booking: ${booking.confirmedStart.toLocaleString('en-US', { timeZone: config.CALENDAR_TIMEZONE })} (${booking.durationMinutes} min) — ${booking.purpose}. Caller: ${ctx.callerPhoneNumber}.${unverifiedContactNote(ctx)}`,
       ).catch((err) => log.error({ err }, 'book_appointment: sendOwnerMessage failed'));
 
       return { ok: true, confirmedStart: formatStartForModel(booking.confirmedStart) };
@@ -419,7 +424,7 @@ export const flagForOwnerAndEndCallTool: VoiceTool<{ reason: string }, InboundCa
       // Urgent (past quiet hours) only for a caller in contacts whose number
       // the carrier vouches for: an unknown caller who gets flagged is as
       // likely a robocall as anything else, and a number can be faked.
-      await sendOwnerMessage(`Inbound call from ${ctx.callerPhoneNumber} needs your attention: ${callerText(input.reason, 600)}`, { urgent: ctx.callerKnown && ctx.callerVerified });
+      await sendOwnerMessage(`Inbound call from ${ctx.callerPhoneNumber} needs your attention: ${callerText(input.reason, 600)}${unverifiedContactNote(ctx)}`, { urgent: ctx.callerKnown && ctx.callerVerified });
       await hangUpAfterSpeaking(ctx);
       return { ok: true };
     });
