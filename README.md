@@ -21,6 +21,8 @@ be done online — and only picks up the phone when it can't.
 
 It also answers your number, if you want it to: an optional inbound line where people can book,
 check or reschedule with you, recognizing callers already in your Google or CardDAV (Fastmail, iCloud) contacts.
+Or have it [screen the calls you don't answer](docs/INBOUND_SCREENING.md): it takes a message from real
+callers and ends the spam calls.
 
 ## Try it in two minutes
 
@@ -290,6 +292,9 @@ What `get_task_status` returns:
   deleted once transcribed (`TRANSCRIBE_TRANSFERS`).
 - **Answers your number.** An optional inbound line lets people book, check or reschedule, and greets
   callers it recognizes from your Google or CardDAV contacts (`INBOUND_BOOKING_ENABLED`).
+- **Screens your missed calls.** Or use that line for the calls you don't answer. Banjo asks who's calling
+  and why, sends you the message, and ends spam calls, which you see only in a daily summary
+  (`INBOUND_MODE=screen`). [What it does and how to turn it on](docs/INBOUND_SCREENING.md).
 
 **Safeguards**
 - **Says it's an AI.** Every outbound call opens with `DISCLOSURE_LINE`, which must say "AI", and each
@@ -317,7 +322,8 @@ What `get_task_status` returns:
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design, [`docs/ROADMAP.md`](docs/ROADMAP.md)
 for what's coming next, [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md) for connecting Claude Code, Hermes Agent or
-OpenClaw, [`docs/RUNBOOKS.md`](docs/RUNBOOKS.md) for operational procedures, and
+OpenClaw, [`docs/INBOUND_SCREENING.md`](docs/INBOUND_SCREENING.md) for screening calls you don't answer,
+[`docs/RUNBOOKS.md`](docs/RUNBOOKS.md) for operational procedures, and
 [`docs/COMPETITIVE_LANDSCAPE.md`](docs/COMPETITIVE_LANDSCAPE.md) for how it compares to other
 open-source projects in this space.
 
@@ -338,8 +344,9 @@ small project. Things worth knowing before you build on it:
   notification, but it isn't prevented.
   **If you're in a jurisdiction with AI-disclosure or two-party-consent rules (TCPA/FCC, California
   AB 2905), check your own calls.** ([#8](https://github.com/shatch/banjo/issues/8))
-- **Recording and transcripts cover outbound calls only.** Recordings live in your Twilio account
-  (two-track), transcripts in Postgres. Both are off by default. Inbound calls are never recorded.
+- **Recording covers outbound calls only.** Recordings live in your Twilio account (two-track),
+  transcripts in Postgres. Both are off by default. Inbound calls are never recorded; their transcripts
+  are saved, but `get_call_transcript` can't read them yet.
   ([#6](https://github.com/shatch/banjo/issues/6))
 - **Call transfer is cold, to one fixed number.** Banjo transfers only after the other party says yes,
   and the model never chooses who to connect. You get no summary of the call before you're connected,
@@ -353,6 +360,9 @@ small project. Things worth knowing before you build on it:
 - **Logs are redacted, not access-controlled.** Phone numbers are logged with only the last 4 digits,
   and voicemail text and raw tool arguments as a length. Error messages from vendors can still quote a
   number, and `LOG_TRANSCRIPTS=true` deliberately logs full call text. Treat logs as sensitive.
+- **Screening missed calls is new.** It has been tested on one AT&T iPhone, needs your carrier to forward
+  unanswered calls, and takes the place of your carrier's voicemail while it's on.
+  ([setup](docs/INBOUND_SCREENING.md))
 - **One call at a time.** The inbound line declines anything arriving while another call is live.
 - **Limits on inbound calls.** A call ends after 10 minutes, a number gets 5 answered calls a day (your
   contacts get 20), and people not in your contacts get 30 a day between them. If you run a busy booking
@@ -658,7 +668,7 @@ src/
   lib/dav/       shared WebDAV plumbing for CalDAV and CardDAV
   transcripts/   opt-in call transcript storage and retention
   recordings/    call recording retention
-  inbound/       inbound call handling: booking flow + caller-ID resolution for greeting personalization
+  inbound/       inbound call handling: booking flow, call screening, caller-ID resolution
   mcp/           remote MCP server for tool-calling clients (e.g. Claude Code)
   session/       per-call state machine wiring telephony <-> voice AI <-> tools
   notifications/ outcome notifications (SMS by default, or Pushover)
